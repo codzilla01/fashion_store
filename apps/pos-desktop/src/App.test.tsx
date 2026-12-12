@@ -70,3 +70,4 @@ describe('the till', () => {
     expect(amountDue(container)).toContain('850');
   });
 });
+

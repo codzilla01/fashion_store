@@ -82,7 +82,8 @@ erDiagram
 ### العملاء والولاء
 
 - `customers`: اسم/هاتف/ملاحظات/تفضيلات مشفرة؛ `phone_lookup_hmac` للبحث exact؛ consent/created_at.
-- `loyalty_ledger`: نقاط موقعة event-based `EARN/REDEEM/ADJUST/EXPIRE`, سبب/فاتورة؛ الرصيد يُجمع من الدفتر.
+- `loyalty_ledger`: نقاط موقعة event-based `EARN/REDEEM/ADJUST/EXPIRE`, سبب/فاتورة؛ الرصيد يُجمع من الدفتر ولا يُخزَّن في عمود.
+- استبدال النقاط: `REDEEM` بسالب النقاط يُكتب داخل معاملة البيع بنفس مفتاح الفاتورة، ويُخصم ما يعادلها (`points × redeem_value_minor`) من إجمالي الفاتورة قبل تسوية الدفعات؛ النقاط لا تُستهلك أكثر من الرصيد ولا أكثر من قيمة الفاتورة ولا تحت الحد الأدنى الذي يضبطه المالك. عند إرجاع الفاتورة تُعاد النقاط المستبدلة (`ADJUST`) مع عكس النقاط المكتسبة (`REVERSAL`). إجمالي الفاتورة يبقى سعر البضاعة، والقيمة النقدية للنقاط تظهر كتسوية (`LOYALTY_POINTS`) في ملخص دفتر اليوم محسوبة من `loyalty_ledger` و`loyalty_settings`، لا كصف في `payments` (طرق `payments` محدودة بـ`CHECK` ولا تُوسَّع بإعادة بناء الجدول في مهاجرة إضافية).
 
 ### المرتجعات والاستبدالات
 
@@ -91,6 +92,14 @@ erDiagram
 - `return_refunds`: مبلغ/وسيلة رد؛ يسجل خروج النقد/رد البطاقة/المحفظة، لا يتجاوز المبلغ المؤهل.
 - `exchange_groups`: ربط return document بفاتورة الاستبدال وفرق السعر والتسوية. بيع البديل فاتورة جديدة؛ الفرق الموجب يدفع، والسالب يعاد وفق السياسة.
 - حركة المخزون موجبة إلى `SELLABLE` فقط للقطعة التي سمح فحصها؛ القطعة غير الصالحة تسجل في bucket غير قابل للبيع أو تُشطب.
+
+### دفتر اليوم والجرد (migration 0008)
+
+- `daily_ledger_entries`: سطر واحد لكل حدث مالي/تشغيلي. `entry_type` محدود بـ`CHECK` إلى `SALE, RETURN, EXCHANGE, CASH_IN, CASH_OUT, STOCK_COUNT, GOODS_RECEIPT, IMPORT_COMMITTED, BACKUP_CREATED, BACKUP_RESTORED, DAY_CLOSE`; `cash_effect_minor` موقَّع (موجب دخول، سالب خروج)، `reference` يحمل معرّف المستند (أو `DAY_OPEN` لتغذية بداية اليوم)، `document_total_minor`/`tax_minor` قيم المستند، `details_json` تفاصيل بلا PII، `day` اليوم المحلي، `previous_hash`/`event_hash` لسلسلة التجزئة، `UNIQUE(branch_id, idempotency_key)`. يوجد فهرس `(branch_id, day, occurred_at)`. triggers ترفض `UPDATE`/`DELETE`.
+- `daily_closings`: إغلاق واحد لكل يوم، `UNIQUE(branch_id, day)`؛ يخزّن `counted_cash_minor` و`expected_cash_minor` و`variance_minor` و`ledger_head_hash` (رأس السلسلة قبل سطر `DAY_CLOSE`) وملاحظات ≤500 حرف ومن أنشأه ومتى. غير قابل للتعديل ولا للحذف.
+- `stock_counts` (موسَّع في 0008): `client_request_key` فريد لكل فرع لترحيل idempotent، `count_no` (`SC-YYYYMMDD-NNNN`)، `status`, سبب، من أنشأه ومتى، و`posted_at`. بعد الترحيل تصبح السطور والرأس غير قابلة للتعديل (triggers).
+- `stock_count_lines`: الرصيد المتوقع وقت الترحيل و`counted_quantity`، و`difference_quantity` **عمود محسوب** (`counted − expected`)؛ قيد `UNIQUE(stock_count_id, variant_id, bucket)` يمنع سطرين لنفس التركيبة.
+- الصلاحيات المزروعة: `ledger.read` للكاشير والمدير والمالك، و`cash.manage` للمدير والمالك فقط.
 
 ### لوحة المالك والمصادقة
 

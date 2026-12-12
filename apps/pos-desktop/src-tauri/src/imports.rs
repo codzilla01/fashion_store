@@ -261,6 +261,23 @@ pub fn commit_import(
         .to_string(),
         &now,
     )?;
+    crate::commands::record_ledger_entry(
+        &tx,
+        &session.branch_id,
+        "IMPORT_COMMITTED",
+        Some(&batch_id),
+        0,
+        0,
+        0,
+        Some(&session.user_id),
+        &serde_json::json!({
+            "products": products_created,
+            "variants": variants_created,
+            "stock_movements": stock_movements,
+        }),
+        Some(&format!("ledger:import:{batch_id}")),
+        &now,
+    )?;
     tx.commit().map_err(db_error)?;
     Ok(ImportCommitResult {
         batch_id,

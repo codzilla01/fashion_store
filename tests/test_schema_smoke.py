@@ -12,6 +12,7 @@ MIGRATION_4 = ROOT / "apps/pos-desktop/src-tauri/migrations/0004_owner_panel.sql
 MIGRATION_5 = ROOT / "apps/pos-desktop/src-tauri/migrations/0005_clock_high_water.sql"
 MIGRATION_6 = ROOT / "apps/pos-desktop/src-tauri/migrations/0006_loyalty_and_imports.sql"
 MIGRATION_7 = ROOT / "apps/pos-desktop/src-tauri/migrations/0007_immutable_documents.sql"
+MIGRATION_8 = ROOT / "apps/pos-desktop/src-tauri/migrations/0008_daily_ledger.sql"
 
 
 class SchemaSmokeTests(unittest.TestCase):
@@ -25,6 +26,7 @@ class SchemaSmokeTests(unittest.TestCase):
         self.db.executescript(MIGRATION_5.read_text(encoding="utf-8"))
         self.db.executescript(MIGRATION_6.read_text(encoding="utf-8"))
         self.db.executescript(MIGRATION_7.read_text(encoding="utf-8"))
+        self.db.executescript(MIGRATION_8.read_text(encoding="utf-8"))
         self.branch = "branch-test"
         self.user = "user-test"
         self.category = "category-test"
@@ -339,3 +341,124 @@ class ImmutableDocumentTests(unittest.TestCase):
             self.db.execute("UPDATE return_documents SET refund_due_minor=1 WHERE id='return-1'")
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("DELETE FROM return_documents WHERE id='return-1'")
+
+
+class DailyLedgerAndStockCountTests(unittest.TestCase):
+    """The day book and the count sheet: history that cannot be rewritten."""
+
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.db.execute("PRAGMA foreign_keys=ON")
+        for migration in (MIGRATION, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5, MIGRATION_6, MIGRATION_7, MIGRATION_8):
+            self.db.executescript(migration.read_text(encoding="utf-8"))
+        self.now = "2026-12-11T09:00:00Z"
+        self.branch = "branch-ledger"
+        self.user = "user-ledger"
+        self.variant = "variant-ledger"
+        self.db.execute(
+            "INSERT INTO branches(id,code,name_ar,name_en,currency_code,tax_rate_bps,prices_include_tax,timezone,created_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?)",
+            (self.branch, "MAIN", "فرع", "Main", "EGP", 0, 0, "Africa/Cairo", self.now),
+        )
+        self.db.execute(
+            "INSERT INTO users(id,username,display_name,password_phc,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+            (self.user, "owner", "Owner", "phc", self.now, self.now),
+        )
+        # The smallest catalog a stock count needs: category, size, colour,
+        # product, and one variant.
+        self.db.execute("INSERT INTO categories(id,branch_id,name_ar,name_en) VALUES('cat','%s','قمصان','Shirts')" % self.branch)
+        self.db.execute("INSERT INTO sizes(id,branch_id,profile_code,size_code,name_ar,name_en) VALUES('size','%s','CLOTHING','M','متوسط','Medium')" % self.branch)
+        self.db.execute("INSERT INTO colors(id,branch_id,color_code,name_ar,name_en) VALUES('color','%s','BLUE','أزرق','Blue')" % self.branch)
+        self.db.execute(
+            "INSERT INTO products(id,branch_id,category_id,name_ar,name_en,base_cost_minor,base_price_minor,created_at,updated_at)"
+            " VALUES('product',?, 'cat','قميص','Shirt',40000,80000,?,?)",
+            (self.branch, self.now, self.now),
+        )
+        self.db.execute(
+            "INSERT INTO product_variants(id,branch_id,product_id,size_id,color_id,sku,created_at,updated_at)"
+            " VALUES(?1,?2,'product','size','color','SH-M-BL',?3,?3)",
+            (self.variant, self.branch, self.now),
+        )
+        self.db.commit()
+
+    def tearDown(self):
+        self.db.close()
+
+    def test_the_daily_ledger_is_append_only(self):
+        self.db.execute(
+            "INSERT INTO daily_ledger_entries(id,branch_id,day,entry_type,document_total_minor,"
+            "tax_minor,cash_effect_minor,occurred_at,event_hash) VALUES(?,?,?,?,?,?,?,?,?)",
+            ("ledger-1", self.branch, "2026-12-11", "CASH_IN", 10_000, 0, 10_000, self.now, "hash-1"),
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE daily_ledger_entries SET cash_effect_minor=1 WHERE id='ledger-1'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("DELETE FROM daily_ledger_entries WHERE id='ledger-1'")
+
+    def test_a_ledger_entry_can_only_be_written_once_per_idempotency_key(self):
+        insert = ("INSERT INTO daily_ledger_entries(id,branch_id,day,entry_type,document_total_minor,"
+                  "tax_minor,cash_effect_minor,occurred_at,event_hash,idempotency_key) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,?)")
+        self.db.execute(insert, ("ledger-2", self.branch, "2026-12-11", "CASH_OUT", 500, 0, -500, self.now, "h2", "cash-out-1"))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute(insert, ("ledger-3", self.branch, "2026-12-11", "CASH_OUT", 500, 0, -500, self.now, "h3", "cash-out-1"))
+
+    def test_a_closed_day_is_never_rewritten_or_deleted(self):
+        self.db.execute(
+            "INSERT INTO daily_closings(id,branch_id,day,closed_by,closed_at,invoice_count,gross_minor,"
+            "tax_minor,returns_minor,net_minor,expected_cash_minor,counted_cash_minor,variance_minor,ledger_head_hash) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("closing-1", self.branch, "2026-12-11", self.user, self.now, 3, 45_000, 5_500, 0, 45_000, 45_000, 44_000, -1_000, "head"),
+        )
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE daily_closings SET variance_minor=0 WHERE id='closing-1'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("DELETE FROM daily_closings WHERE id='closing-1'")
+
+    def test_a_day_closes_once(self):
+        insert = ("INSERT INTO daily_closings(id,branch_id,day,closed_by,closed_at,invoice_count,gross_minor,"
+                  "tax_minor,returns_minor,net_minor,expected_cash_minor,counted_cash_minor,variance_minor,ledger_head_hash) "
+                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+        self.db.execute(insert, ("closing-2", self.branch, "2026-12-10", self.user, self.now, 0, 0, 0, 0, 0, 0, 0, 0, "h"))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute(insert, ("closing-3", self.branch, "2026-12-10", self.user, self.now, 0, 0, 0, 0, 0, 0, 0, 0, "h"))
+
+    def test_the_ledger_permissions_follow_the_till(self):
+        cashier = {row[0] for row in self.db.execute(
+            "SELECT permission_code FROM role_permissions WHERE role_code='cashier'")}
+        owner = {row[0] for row in self.db.execute(
+            "SELECT permission_code FROM role_permissions WHERE role_code='owner'")}
+        self.assertIn("ledger.read", cashier)
+        # Reading the day is a cashier right; moving cash and closing is not.
+        self.assertNotIn("cash.manage", cashier)
+        self.assertIn("cash.manage", owner)
+
+    def test_a_posted_stock_count_is_immutable(self):
+        self.db.execute(
+            "INSERT INTO stock_counts(id,branch_id,count_no,status,started_at,posted_at,created_by,reason,client_request_key) "
+            "VALUES(?,?,?,?,?,?,?,?,?)",
+            ("count-1", self.branch, "SC-20261211-0001", "POSTED", self.now, self.now, self.user, "monthly", "request-1"),
+        )
+        self.db.execute(
+            "INSERT INTO stock_count_lines(id,branch_id,stock_count_id,variant_id,bucket,expected_quantity,counted_quantity) "
+            "VALUES(?,?,?,?,?,?,?)",
+            ("count-line-1", self.branch, "count-1", self.variant, "SELLABLE", 4, 6),
+        )
+        difference = self.db.execute(
+            "SELECT difference_quantity FROM stock_count_lines WHERE id='count-line-1'").fetchone()[0]
+        self.assertEqual(difference, 2, "the difference is a generated column, not a stored one")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE stock_counts SET status='DRAFT' WHERE id='count-1'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("DELETE FROM stock_counts WHERE id='count-1'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE stock_count_lines SET counted_quantity=0 WHERE id='count-line-1'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("DELETE FROM stock_count_lines WHERE id='count-line-1'")
+
+    def test_a_count_cannot_be_posted_twice_from_the_same_request(self):
+        insert = ("INSERT INTO stock_counts(id,branch_id,count_no,status,started_at,created_by,reason,client_request_key) "
+                  "VALUES(?,?,?,?,?,?,?,?)")
+        self.db.execute(insert, ("count-2", self.branch, "SC-20261211-0002", "POSTED", self.now, self.user, "r", "request-2"))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute(insert, ("count-3", self.branch, "SC-20261211-0003", "POSTED", self.now, self.user, "r", "request-2"))

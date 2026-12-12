@@ -192,6 +192,10 @@ pub fn prepare_restore(
         let connection =
             Connection::open(&temp_path).map_err(|_| "BACKUP_DATABASE_OPEN_FAILED".to_string())?;
         db::set_sqlcipher_key(&connection, &imported_key)?;
+        validate_structure(&connection)?;
+        // The copy was taken by some release, possibly an older one: migrate
+        // the copy to this build before it replaces anything.
+        let connection = db::upgrade_schema(connection)?;
         validate_database(&connection)?;
         Ok::<Connection, String>(connection)
     })();
@@ -231,7 +235,11 @@ pub fn copy_into_current_database(
     validate_database(destination)
 }
 
-pub fn validate_database(connection: &Connection) -> Result<(), String> {
+/// Check the structure of a database without insisting on its schema version.
+///
+/// A restore has to read a database written by an older release, so the
+/// version is checked separately, after the structure itself is trusted.
+pub fn validate_structure(connection: &Connection) -> Result<(), String> {
     let version: String = connection
         .query_row("PRAGMA cipher_version", [], |row| row.get(0))
         .map_err(|_| "SQLCIPHER_REQUIRED".to_string())?;
@@ -255,6 +263,12 @@ pub fn validate_database(connection: &Connection) -> Result<(), String> {
     if foreign_key_error.is_some() {
         return Err("BACKUP_FOREIGN_KEY_CHECK_FAILED".to_string());
     }
+    Ok(())
+}
+
+/// Check the structure and that the schema is exactly the one this build writes.
+pub fn validate_database(connection: &Connection) -> Result<(), String> {
+    validate_structure(connection)?;
     let schema_version: i64 = connection
         .query_row(
             "SELECT COALESCE(MAX(version),0) FROM schema_migrations",

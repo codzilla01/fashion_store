@@ -91,6 +91,10 @@ pub struct CatalogSetupOptions {
 pub struct CreateSaleRequest {
     pub idempotency_key: String,
     pub customer_id: Option<String>,
+    /// Points the customer chose to spend on this bill. Absent means none,
+    /// which keeps older callers and tests valid.
+    #[serde(default)]
+    pub redeem_points: Option<i64>,
     pub lines: Vec<SaleLineInput>,
     pub invoice_discount_bps: i64,
     pub discount_reason: Option<String>,
@@ -119,6 +123,8 @@ pub struct SaleResult {
     /// Change handed back to the customer when cash was tendered above the
     /// total. The invoice is always settled at `total_minor`.
     pub change_minor: i64,
+    /// Points spent on this bill; their value is already off `total_minor`.
+    pub points_redeemed: i64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1161,6 +1167,18 @@ pub fn create_sale(
         .filter(|p| p.method == "CASH")
         .try_fold(0i64, |sum, p| sum.checked_add(p.amount_minor))
         .ok_or_else(|| "AMOUNT_OVERFLOW".to_string())?;
+    let requested_points = request.redeem_points.unwrap_or(0);
+    if requested_points < 0 || requested_points > 10_000_000 {
+        return Err("LOYALTY_POINTS_INVALID".to_string());
+    }
+    if requested_points > 0 && request.customer_id.is_none() {
+        return Err("LOYALTY_REQUIRES_CUSTOMER".to_string());
+    }
+    if request.payments.iter().any(|p| p.method == "STORE_CREDIT") && requested_points > 0 {
+        // Both are paid from the same customer balance; combining them in one
+        // bill would let one of the two balances be spent twice.
+        return Err("STORE_CREDIT_WITH_POINTS_NOT_SUPPORTED".to_string());
+    }
     // Store credit belongs to a customer, so it can only be used when the
     // sale is attached to one.
     if request.payments.iter().any(|p| p.method == "STORE_CREDIT") && request.customer_id.is_none()
@@ -1185,6 +1203,7 @@ pub fn create_sale(
             invoice_no,
             total_minor,
             change_minor: 0,
+            points_redeemed: 0,
         });
     }
 
@@ -1384,6 +1403,46 @@ pub fn create_sale(
     if posted_total != total_minor || tax_base_total != net_after_discounts {
         return Err("INVOICE_TOTALS_INCONSISTENT".to_string());
     }
+    // A loyalty redemption is a payment in points: the points are worth money,
+    // and that money is settled by the bill rather than by cash or a card. The
+    // invoice total therefore stays what the goods cost, and the redemption is
+    // recorded next to the other payments. The cap is checked against the live
+    // balance inside the transaction, so points cannot be spent twice.
+    let loyalty_settings = crate::loyalty::read_settings(&tx, &session.branch_id)?;
+    let loyalty_discount_minor = if requested_points > 0 {
+        let customer_id = request
+            .customer_id
+            .as_deref()
+            .ok_or_else(|| "LOYALTY_REQUIRES_CUSTOMER".to_string())?;
+        let balance: i64 = tx
+            .query_row(
+                "SELECT COALESCE(SUM(points_delta),0) FROM loyalty_ledger WHERE branch_id=?1 AND customer_id=?2",
+                params![session.branch_id, customer_id],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        let usable = crate::loyalty::redeemable_points(&loyalty_settings, balance, total_minor);
+        if usable <= 0 {
+            return Err("LOYALTY_REDEMPTION_NOT_ALLOWED".to_string());
+        }
+        if requested_points > usable {
+            return Err("LOYALTY_POINTS_NOT_AVAILABLE".to_string());
+        }
+        requested_points
+            .checked_mul(loyalty_settings.redeem_value_minor)
+            .ok_or_else(|| "AMOUNT_OVERFLOW".to_string())?
+    } else {
+        0
+    };
+    let paid_before_redemption = settled_before_cash
+        .checked_add(cash_tendered)
+        .ok_or_else(|| "AMOUNT_OVERFLOW".to_string())?;
+    let settled_total = paid_before_redemption
+        .checked_add(loyalty_discount_minor)
+        .ok_or_else(|| "AMOUNT_OVERFLOW".to_string())?;
+    if settled_total < total_minor {
+        return Err("PAYMENT_TOTAL_MISMATCH".to_string());
+    }
     // Card, wallet and store credit have to settle their share exactly; cash
     // may be tendered above it, and the extra becomes the change due.
     if settled_before_cash > total_minor {
@@ -1391,7 +1450,9 @@ pub fn create_sale(
     }
     let remaining_cash_due = total_minor
         .checked_sub(settled_before_cash)
-        .ok_or_else(|| "AMOUNT_OVERFLOW".to_string())?;
+        .ok_or_else(|| "AMOUNT_OVERFLOW".to_string())?
+        .checked_sub(loyalty_discount_minor)
+        .ok_or_else(|| "PAYMENT_TOTAL_MISMATCH".to_string())?;
     if cash_tendered < remaining_cash_due {
         return Err("PAYMENT_TOTAL_MISMATCH".to_string());
     }
@@ -1492,7 +1553,22 @@ pub fn create_sale(
                 &now,
             )?;
         }
+        // Spending points is written before earning them, so a bill that spends
+        // the balance and earns it back in the same transaction still checks
+        // against the balance the customer walked in with.
+        crate::loyalty::redeem_points(
+            &tx,
+            &session.branch_id,
+            customer_id,
+            &invoice_id,
+            requested_points,
+            total_minor,
+            &session.user_id,
+            &now,
+        )?;
         // Loyalty is optional: when the programme is off this writes nothing.
+        // Points are earned on the value of the goods, not on the part of the
+        // bill that was itself paid with points.
         crate::loyalty::award_points_for_invoice(
             &tx,
             &session.branch_id,
@@ -1524,12 +1600,38 @@ pub fn create_sale(
         &details,
         &now,
     )?;
+    // The ledger line commits with the sale: the day's cash total can never
+    // disagree with the invoices, because neither exists without the other.
+    let cash_applied = tendered
+        .iter()
+        .filter(|(method, _)| method == "CASH")
+        .try_fold(0i64, |sum, (_, amount)| sum.checked_add(*amount))
+        .ok_or_else(|| "AMOUNT_OVERFLOW".to_string())?;
+    record_ledger_entry(
+        &tx,
+        &session.branch_id,
+        "SALE",
+        Some(&invoice_id),
+        total_minor,
+        tax_minor,
+        cash_applied,
+        Some(&session.user_id),
+        &serde_json::json!({
+            "invoice_no": invoice_no,
+            "gross_minor": subtotal,
+            "discount_minor": item_discount + invoice_discount,
+            "returned_later": false,
+        }),
+        Some(&format!("ledger:sale:{invoice_id}")),
+        &now,
+    )?;
     tx.commit().map_err(db_error)?;
     Ok(SaleResult {
         invoice_id,
         invoice_no,
         total_minor,
         change_minor: overpayment,
+        points_redeemed: requested_points,
     })
 }
 
@@ -2181,6 +2283,30 @@ pub fn record_return(
         &details,
         &now,
     )?;
+    let cash_refunded = request
+        .refunds
+        .iter()
+        .filter(|refund| refund.method == "CASH")
+        .try_fold(0i64, |sum, refund| sum.checked_add(refund.amount_minor))
+        .ok_or_else(|| "AMOUNT_OVERFLOW".to_string())?;
+    record_ledger_entry(
+        &tx,
+        &session.branch_id,
+        "RETURN",
+        Some(&return_id),
+        refund_due_minor,
+        0,
+        -cash_refunded,
+        Some(&session.user_id),
+        &serde_json::json!({
+            "return_no": return_no,
+            "refund_due_minor": refund_due_minor,
+            "cash_refund_minor": cash_refunded,
+            "line_count": seen_lines.len(),
+        }),
+        Some(&format!("ledger:return:{return_id}")),
+        &now,
+    )?;
     tx.commit().map_err(db_error)?;
     Ok(ReturnResult {
         return_id,
@@ -2666,6 +2792,37 @@ pub fn create_exchange(
         Some(&return_id),
         Some(request.reason.trim()),
         &details,
+        &now,
+    )?;
+    let cash_collected = request
+        .payments
+        .iter()
+        .filter(|payment| payment.method == "CASH")
+        .try_fold(0i64, |sum, payment| sum.checked_add(payment.amount_minor))
+        .ok_or_else(|| "AMOUNT_OVERFLOW".to_string())?;
+    let cash_refunded = request
+        .refunds
+        .iter()
+        .filter(|refund| refund.method == "CASH")
+        .try_fold(0i64, |sum, refund| sum.checked_add(refund.amount_minor))
+        .ok_or_else(|| "AMOUNT_OVERFLOW".to_string())?;
+    record_ledger_entry(
+        &tx,
+        &session.branch_id,
+        "EXCHANGE",
+        Some(&return_id),
+        replacement_total,
+        tax_minor,
+        cash_collected - cash_refunded,
+        Some(&session.user_id),
+        &serde_json::json!({
+            "return_no": return_no,
+            "replacement_invoice_no": replacement_invoice_no,
+            "returned_value_minor": returned_value_minor,
+            "replacement_total_minor": replacement_total,
+            "price_difference_minor": price_difference,
+        }),
+        Some(&format!("ledger:exchange:{return_id}")),
         &now,
     )?;
     tx.commit().map_err(db_error)?;
@@ -3650,6 +3807,28 @@ pub fn receive_goods(
         &serde_json::json!({"receipt_no":receipt_no,"line_count":receipt_lines.len()}).to_string(),
         &now,
     )?;
+    let received_value: i64 = receipt_lines.iter().try_fold(0i64, |sum, line| {
+        sum.checked_add(line.2.saturating_mul(line.3))
+            .ok_or_else(|| "AMOUNT_OVERFLOW".to_string())
+    })?;
+    record_ledger_entry(
+        &tx,
+        &session.branch_id,
+        "GOODS_RECEIPT",
+        Some(&receipt_id),
+        received_value.max(0),
+        0,
+        0,
+        Some(&session.user_id),
+        &serde_json::json!({
+            "receipt_no": receipt_no,
+            "purchase_order_id": request.purchase_order_id,
+            "line_count": receipt_lines.len(),
+            "received_value_minor": received_value,
+        }),
+        Some(&format!("ledger:goods-receipt:{receipt_id}")),
+        &now,
+    )?;
     tx.commit().map_err(db_error)?;
     Ok(GoodsReceiptResult {
         receipt_id,
@@ -3704,6 +3883,19 @@ pub fn create_encrypted_backup(
                 params![i64::try_from(byte_size).map_err(|_| "BACKUP_SIZE_INVALID".to_string())?,sha256,finished_at,session.branch_id,backup_id]).map_err(db_error)?;
             insert_audit(&tx,&Uuid::new_v4().to_string(),Some(&session.branch_id),Some(&session.user_id),"BACKUP_CREATED","backup",Some(&backup_id),None,
                 &serde_json::json!({"filename":filename,"byte_size":byte_size,"destination_kind":destination_kind}).to_string(),&finished_at)?;
+            record_ledger_entry(
+                &tx,
+                &session.branch_id,
+                "BACKUP_CREATED",
+                Some(&backup_id),
+                0,
+                0,
+                0,
+                Some(&session.user_id),
+                &serde_json::json!({"filename":filename,"byte_size":byte_size,"destination_kind":destination_kind}),
+                Some(&format!("ledger:backup-created:{backup_id}")),
+                &finished_at,
+            )?;
             tx.commit().map_err(db_error)?;
             Ok(BackupOperationResult {
                 status: "SUCCESS".to_string(),
@@ -3805,6 +3997,19 @@ pub fn restore_encrypted_backup(
         ).map_err(db_error)?;
         insert_audit(&tx,&Uuid::new_v4().to_string(),Some(&session.branch_id),Some(&session.user_id),"BACKUP_RESTORED","backup",Some(&backup_id),None,
             &serde_json::json!({"filename":filename,"pre_restore_backup":pre_restore_path.file_name().and_then(|name|name.to_str()).unwrap_or("pre-restore.bkz")}).to_string(),&completed_at)?;
+        record_ledger_entry(
+            &tx,
+            &session.branch_id,
+            "BACKUP_RESTORED",
+            Some(&backup_id),
+            0,
+            0,
+            0,
+            Some(&session.user_id),
+            &serde_json::json!({"filename":filename,"byte_size":source_size}),
+            Some(&format!("ledger:backup-restored:{backup_id}")),
+            &completed_at,
+        )?;
         tx.commit().map_err(db_error)
     })();
     let status = if audit_result.is_ok() {
@@ -3894,6 +4099,133 @@ pub fn get_sales_summary(
         returns_minor,
         net_minor: gross_minor.saturating_sub(returns_minor),
     })
+}
+
+/// One invoice as the shop sees it in a list.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InvoiceListRow {
+    pub id: String,
+    pub invoice_no: String,
+    pub created_at: String,
+    pub status: String,
+    pub total_minor: i64,
+    pub tax_minor: i64,
+    pub item_count: i64,
+    /// The customer's name, decrypted for the signed-in cashier only.
+    pub customer_name: Option<String>,
+    pub cashier_name: String,
+    pub methods: String,
+}
+
+/// The most recent invoices, newest first.
+///
+/// This replaces reading the table by hand at the counter: the cashier can
+/// find a sale to reprint it, and the manager can see the day's documents.
+/// Customer names are decrypted here and never stored in the clear.
+#[tauri::command]
+pub fn list_invoices(
+    state: tauri::State<'_, AppState>,
+    session_token: String,
+    limit: Option<i64>,
+) -> Result<Vec<InvoiceListRow>, String> {
+    let session = require_permission(&state, &session_token, "sales.read")?;
+    let limit = limit.unwrap_or(50).clamp(1, 200);
+    let db = state.db.lock().map_err(|_| "DB_LOCK_FAILED".to_string())?;
+    let mut statement = db
+        .prepare(
+            "SELECT i.id,i.invoice_no,i.created_at,i.status,i.total_minor,i.tax_minor,
+                    (SELECT COUNT(*) FROM invoice_lines il WHERE il.branch_id=i.branch_id AND il.invoice_id=i.id),
+                    c.name_ciphertext,COALESCE(u.display_name,''),
+                    (SELECT GROUP_CONCAT(DISTINCT p.method) FROM payments p WHERE p.branch_id=i.branch_id AND p.invoice_id=i.id)
+             FROM invoices i
+             LEFT JOIN customers c ON c.branch_id=i.branch_id AND c.id=i.customer_id
+             LEFT JOIN users u ON u.id=i.cashier_user_id
+             WHERE i.branch_id=?1
+             ORDER BY i.created_at DESC LIMIT ?2",
+        )
+        .map_err(db_error)?;
+    let rows = statement
+        .query_map(params![session.branch_id, limit], |row| {
+            Ok((
+                InvoiceListRow {
+                    id: row.get(0)?,
+                    invoice_no: row.get(1)?,
+                    created_at: row.get(2)?,
+                    status: row.get(3)?,
+                    total_minor: row.get(4)?,
+                    tax_minor: row.get(5)?,
+                    item_count: row.get(6)?,
+                    customer_name: None,
+                    cashier_name: row.get(8)?,
+                    methods: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                },
+                row.get::<_, Option<Vec<u8>>>(7)?,
+            ))
+        })
+        .map_err(db_error)?;
+    let mut invoices = Vec::new();
+    for row in rows {
+        let (mut invoice, name_blob) = row.map_err(db_error)?;
+        invoice.customer_name = match name_blob {
+            Some(blob) => Some(
+                String::from_utf8(db::decrypt_personal_field(&state.personal_data_key, &blob)?)
+                    .map_err(|_| "CUSTOMER_DATA_INVALID".to_string())?,
+            ),
+            None => None,
+        };
+        invoices.push(invoice);
+    }
+    Ok(invoices)
+}
+
+/// One line of the audit trail.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditEventRow {
+    pub id: String,
+    pub action_code: String,
+    pub entity_type: String,
+    pub entity_id: Option<String>,
+    pub reason: Option<String>,
+    pub details: String,
+    pub occurred_at: String,
+    pub actor_name: String,
+}
+
+/// The tamper-evident audit trail, newest first.
+#[tauri::command]
+pub fn list_audit_events(
+    state: tauri::State<'_, AppState>,
+    session_token: String,
+    limit: Option<i64>,
+) -> Result<Vec<AuditEventRow>, String> {
+    let session = require_permission(&state, &session_token, "audit.read")?;
+    let limit = limit.unwrap_or(60).clamp(1, 500);
+    let db = state.db.lock().map_err(|_| "DB_LOCK_FAILED".to_string())?;
+    let mut statement = db
+        .prepare(
+            "SELECT a.id,a.action_code,a.entity_type,a.entity_id,a.reason,a.details_json,a.occurred_at,COALESCE(u.display_name,'')
+             FROM audit_log a LEFT JOIN users u ON u.id=a.actor_user_id
+             WHERE a.branch_id IS NULL OR a.branch_id=?1
+             ORDER BY a.occurred_at DESC, a.rowid DESC LIMIT ?2",
+        )
+        .map_err(db_error)?;
+    let rows = statement
+        .query_map(params![session.branch_id, limit], |row| {
+            Ok(AuditEventRow {
+                id: row.get(0)?,
+                action_code: row.get(1)?,
+                entity_type: row.get(2)?,
+                entity_id: row.get(3)?,
+                reason: row.get(4)?,
+                details: row.get(5)?,
+                occurred_at: row.get(6)?,
+                actor_name: row.get(7)?,
+            })
+        })
+        .map_err(db_error)?;
+    rows.map(|row| row.map_err(db_error)).collect()
 }
 
 #[tauri::command]
@@ -4137,6 +4469,73 @@ fn next_document_number(
         .unwrap_or(0)
         .checked_add(1)
         .ok_or_else(|| "INVOICE_SEQUENCE_EXHAUSTED".to_string())?;
+    Ok(format!("{prefix}-{local_day}-{sequence:04}"))
+}
+
+/// Append the ledger line of a business event.
+///
+/// The day is the local calendar day of the moment the event happened, so the
+/// closing of a shift finds everything that belongs to it even when the sale
+/// is written just before or after midnight UTC.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_ledger_entry(
+    tx: &Transaction<'_>,
+    branch_id: &str,
+    entry_type: &str,
+    reference: Option<&str>,
+    document_total_minor: i64,
+    tax_minor: i64,
+    cash_effect_minor: i64,
+    actor_user_id: Option<&str>,
+    details: &serde_json::Value,
+    idempotency_key: Option<&str>,
+    occurred_at: &str,
+) -> Result<(), String> {
+    let day = crate::ledger::local_day(Local::now());
+    crate::ledger::record(
+        tx,
+        branch_id,
+        entry_type,
+        reference,
+        document_total_minor,
+        tax_minor,
+        cash_effect_minor,
+        actor_user_id,
+        &details.to_string(),
+        idempotency_key,
+        occurred_at,
+        &day,
+    )
+}
+
+/// Number a document stored in its own table (`stock_counts`, for instance)
+/// using the same per-day sequence rule as invoices.
+pub(crate) fn next_scoped_document_number(
+    tx: &Transaction<'_>,
+    branch_id: &str,
+    table: &str,
+    prefix: &str,
+    local_day: &str,
+) -> Result<String, String> {
+    // `table` is a compile-time constant at every call site; it is still
+    // checked against a fixed list so it can never become an injection point.
+    if !matches!(table, "stock_counts") {
+        return Err("DOCUMENT_TABLE_INVALID".to_string());
+    }
+    let pattern = escape_like(&format!("{prefix}-{local_day}-%"));
+    let sql = format!(
+        "SELECT MAX(count_no) FROM {table} WHERE branch_id=?1 AND count_no LIKE ?2 ESCAPE '\\'",
+    );
+    let highest: Option<String> = tx
+        .query_row(&sql, params![branch_id, pattern], |row| row.get(0))
+        .map_err(db_error)?;
+    let sequence = highest
+        .as_deref()
+        .and_then(|number| number.rsplit('-').next())
+        .and_then(|tail| tail.parse::<i64>().ok())
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| "DOCUMENT_SEQUENCE_EXHAUSTED".to_string())?;
     Ok(format!("{prefix}-{local_day}-{sequence:04}"))
 }
 
