@@ -115,13 +115,8 @@ pub fn points_for_discount(settings: &LoyaltySettings, discount_minor: i64) -> i
 /// Three rules apply, and the smallest wins: the balance, the minimum the shop
 /// set for a redemption, and the value of the bill itself. A bill of 40 EGP
 /// cannot be paid for with 100 points worth 100 EGP.
-pub fn redeemable_points(
-    settings: &LoyaltySettings,
-    balance: i64,
-    bill_minor: i64,
-) -> i64 {
-    if !settings.is_enabled || balance <= 0 || bill_minor <= 0 || settings.redeem_value_minor <= 0
-    {
+pub fn redeemable_points(settings: &LoyaltySettings, balance: i64, bill_minor: i64) -> i64 {
+    if !settings.is_enabled || balance <= 0 || bill_minor <= 0 || settings.redeem_value_minor <= 0 {
         return 0;
     }
     if balance < settings.min_redeem_points {
@@ -626,7 +621,10 @@ mod tests {
         // Below the shop's minimum, nothing may be redeemed at all.
         assert_eq!(redeemable_points(&settings, 40, 100_000), 0);
         // A switched-off programme redeems nothing.
-        let off = LoyaltySettings { is_enabled: false, ..settings };
+        let off = LoyaltySettings {
+            is_enabled: false,
+            ..settings
+        };
         assert_eq!(redeemable_points(&off, 10_000, 100_000), 0);
     }
 

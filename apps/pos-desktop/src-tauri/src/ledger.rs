@@ -15,8 +15,8 @@
 //!   balance is still derived from the movement ledger; a count never writes a
 //!   balance directly.
 
-use crate::commands::{db_error, insert_audit, require_permission};
 use crate::AppState;
+use crate::commands::{db_error, insert_audit, require_permission};
 use chrono::{Local, NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -38,7 +38,8 @@ pub fn local_day(date: chrono::DateTime<Local>) -> String {
 
 /// Reject a day that is not a real `YYYY-MM-DD` date in this decade.
 fn validate_day(day: &str) -> Result<(), String> {
-    let parsed = NaiveDate::parse_from_str(day, "%Y-%m-%d").map_err(|_| "DAY_INVALID".to_string())?;
+    let parsed =
+        NaiveDate::parse_from_str(day, "%Y-%m-%d").map_err(|_| "DAY_INVALID".to_string())?;
     let year = parsed.format("%Y").to_string().parse::<i32>().unwrap_or(0);
     if !(2000..=2100).contains(&year) {
         return Err("DAY_INVALID".to_string());
@@ -226,8 +227,11 @@ fn payments_by_method(
 
 /// The UTC window of one local calendar day.
 fn day_window(day: &str) -> Result<(String, String), String> {
-    let parsed = NaiveDate::parse_from_str(day, "%Y-%m-%d").map_err(|_| "DAY_INVALID".to_string())?;
-    let start = parsed.and_hms_opt(0, 0, 0).ok_or_else(|| "DAY_INVALID".to_string())?;
+    let parsed =
+        NaiveDate::parse_from_str(day, "%Y-%m-%d").map_err(|_| "DAY_INVALID".to_string())?;
+    let start = parsed
+        .and_hms_opt(0, 0, 0)
+        .ok_or_else(|| "DAY_INVALID".to_string())?;
     let end = parsed
         .succ_opt()
         .and_then(|next| next.and_hms_opt(0, 0, 0))
@@ -325,11 +329,7 @@ fn cash_totals(cash_sales: i64, cash_refunds: i64, entries: &[LedgerEntryRow]) -
     }
 }
 
-fn build_summary(
-    db: &Connection,
-    branch_id: &str,
-    day: &str,
-) -> Result<DayLedgerSummary, String> {
+fn build_summary(db: &Connection, branch_id: &str, day: &str) -> Result<DayLedgerSummary, String> {
     let (from, to) = day_window(day)?;
     let (invoice_count, gross_minor, tax_minor): (i64, i64, i64) = db
         .query_row(
@@ -709,8 +709,7 @@ pub fn close_day(
         &now,
     )?;
     tx.commit().map_err(db_error)?;
-    read_closing(&db, &session.branch_id, &day)?
-        .ok_or_else(|| "CLOSING_NOT_FOUND".to_string())
+    read_closing(&db, &session.branch_id, &day)?.ok_or_else(|| "CLOSING_NOT_FOUND".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1082,7 +1081,9 @@ pub fn get_stock_counts(
 
 #[cfg(test)]
 mod tests {
-    use super::{DAY_OPEN_REFERENCE, LedgerEntryRow, cash_totals, day_window, local_day, validate_day};
+    use super::{
+        DAY_OPEN_REFERENCE, LedgerEntryRow, cash_totals, day_window, local_day, validate_day,
+    };
     use chrono::NaiveDate;
 
     fn entry(entry_type: &str, reference: Option<&str>, cash_effect_minor: i64) -> LedgerEntryRow {
@@ -1113,7 +1114,11 @@ mod tests {
 
     #[test]
     fn a_float_recorded_as_an_out_lowers_the_opening_instead_of_adding_a_payout() {
-        let totals = cash_totals(0, 0, &[entry("CASH_OUT", Some(DAY_OPEN_REFERENCE), -10_000)]);
+        let totals = cash_totals(
+            0,
+            0,
+            &[entry("CASH_OUT", Some(DAY_OPEN_REFERENCE), -10_000)],
+        );
         assert_eq!(totals.opening_cash_minor, -10_000);
         assert_eq!(totals.cash_out_minor, 0);
         assert_eq!(totals.expected_cash_minor, -10_000);
@@ -1137,7 +1142,14 @@ mod tests {
 
     #[test]
     fn a_non_cash_event_does_not_move_the_drawer() {
-        let totals = cash_totals(0, 0, &[entry("STOCK_COUNT", None, 0), entry("BACKUP_CREATED", None, 0)]);
+        let totals = cash_totals(
+            0,
+            0,
+            &[
+                entry("STOCK_COUNT", None, 0),
+                entry("BACKUP_CREATED", None, 0),
+            ],
+        );
         assert_eq!(totals.expected_cash_minor, 0);
     }
 
