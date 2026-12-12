@@ -17,7 +17,7 @@
 
 use crate::AppState;
 use crate::commands::{db_error, insert_audit, require_permission};
-use chrono::{Local, NaiveDate, Utc};
+use chrono::{Local, NaiveDate, TimeZone, Utc};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -317,7 +317,9 @@ fn cash_totals(cash_sales: i64, cash_refunds: i64, entries: &[LedgerEntryRow]) -
         }
         match entry.entry_type.as_str() {
             "CASH_IN" => cash_in_minor += entry.cash_effect_minor,
-            "CASH_OUT" => cash_out_minor += entry.cash_effect_minor.unsigned_abs(),
+            // A cash-out entry stores a negative effect; the payout total is
+            // held positive, so the sign is flipped on an i64.
+            "CASH_OUT" => cash_out_minor += -entry.cash_effect_minor,
             _ => {}
         }
     }
