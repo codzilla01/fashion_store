@@ -132,6 +132,7 @@ pub fn redeemable_points(settings: &LoyaltySettings, balance: i64, bill_minor: i
 /// customer actually pays. A point can never be spent twice because the
 /// balance is the ledger sum and the row is written inside the sale
 /// transaction.
+#[allow(clippy::too_many_arguments)]
 pub fn redeem_points(
     tx: &Transaction<'_>,
     branch_id: &str,

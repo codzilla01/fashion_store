@@ -1168,7 +1168,7 @@ pub fn create_sale(
         .try_fold(0i64, |sum, p| sum.checked_add(p.amount_minor))
         .ok_or_else(|| "AMOUNT_OVERFLOW".to_string())?;
     let requested_points = request.redeem_points.unwrap_or(0);
-    if requested_points < 0 || requested_points > 10_000_000 {
+    if !(0..=10_000_000).contains(&requested_points) {
         return Err("LOYALTY_POINTS_INVALID".to_string());
     }
     if requested_points > 0 && request.customer_id.is_none() {

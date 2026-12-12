@@ -501,8 +501,7 @@ pub fn record_cash_movement(
     let session = require_permission(&state, &session_token, "cash.manage")?;
     let reason = request.reason.trim();
     if !matches!(request.direction.as_str(), "IN" | "OUT")
-        || request.amount_minor <= 0
-        || request.amount_minor > 10_000_000
+        || !(1..=10_000_000).contains(&request.amount_minor)
         || reason.is_empty()
         || reason.chars().count() > 200
         || request.idempotency_key.len() < 8
@@ -607,7 +606,7 @@ pub fn close_day(
     request: CloseDayRequest,
 ) -> Result<ClosingRow, String> {
     let session = require_permission(&state, &session_token, "cash.manage")?;
-    if request.counted_cash_minor < 0 || request.counted_cash_minor > 100_000_000 {
+    if !(0..=100_000_000).contains(&request.counted_cash_minor) {
         return Err("COUNTED_CASH_INVALID".to_string());
     }
     let notes = request
@@ -836,8 +835,7 @@ pub fn post_stock_count(
     for line in &request.lines {
         let bucket = line.bucket.as_deref().unwrap_or("SELLABLE");
         if !matches!(bucket, "SELLABLE" | "DAMAGED" | "QUARANTINE")
-            || line.counted_quantity < 0
-            || line.counted_quantity > 1_000_000
+            || !(0..=1_000_000).contains(&line.counted_quantity)
             || !seen.insert((line.variant_id.clone(), bucket.to_string()))
         {
             return Err("STOCK_COUNT_LINE_INVALID".to_string());
