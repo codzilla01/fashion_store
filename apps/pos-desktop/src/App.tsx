@@ -332,8 +332,11 @@ function App() {
   const [discountReason, setDiscountReason] = useState('');
   const [payments, setPayments] = useState<PaymentLine[]>([{ id: 'pay-1', method: 'CASH', amountMinor: 0 }]);
   const [notice, setNotice] = useState<{ text: string; kind: 'success' | 'error' } | null>(null);
-  const [salesToday, setSalesToday] = useState(724000);
-  const [invoiceCount, setInvoiceCount] = useState(23);
+  // The three cards above the catalog used to be seeded with a made-up day
+  // (7,240 EGP in 23 invoices and a "+12.8%" trend) that never changed. They
+  // now read the same day summary the day book reads; when there is no
+  // backend they show a dash rather than a figure nobody earned.
+  const [dayStats, setDayStats] = useState<{ grossMinor: number; invoiceCount: number } | null>(null);
   const [lastInvoice, setLastInvoice] = useState('—');
   const [lastInvoiceId, setLastInvoiceId] = useState<string | null>(null);
   const [isTauri, setIsTauri] = useState(() => Boolean((window as Window & { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__));
@@ -437,8 +440,6 @@ function App() {
     if (!native) {
       setGate('ready');
     } else {
-      setSalesToday(0);
-      setInvoiceCount(0);
       void bootDesktop().catch(() => setGate('error'));
     }
     const handler = (event: KeyboardEvent) => {
@@ -585,8 +586,25 @@ function App() {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
+  // Today's takings, invoice count and average ticket: the same summary the
+  // day book shows, so the two screens cannot disagree. A cashier holds
+  // `ledger.read`, so this is not a manager-only figure.
+  const refreshDayStats = useCallback(async (token: string) => {
+    if (!token) return;
+    try {
+      const summary = await invoke<{ grossMinor: number; invoiceCount: number }>('get_day_ledger', {
+        sessionToken: token,
+      });
+      setDayStats({ grossMinor: summary.grossMinor, invoiceCount: summary.invoiceCount });
+    } catch {
+      // A failed read is not a zero day: keep the last known figure and let
+      // the day book report the error if the manager opens it.
+    }
+  }, []);
+
   async function loadNativeCatalog(token: string) {
     const rows = await invoke<NativeCatalogItem[]>('get_catalog', { sessionToken: token });
+    void refreshDayStats(token);
     setCatalogItems(mapNativeCatalog(rows));
   }
 
@@ -1143,6 +1161,26 @@ function App() {
     }
   }
 
+  // Sign out really ends the session: the token is revoked in Rust, and then
+  // the shell is reloaded so no screen, cart, customer or report from the last
+  // session can survive into the next person's shift. The desktop app holds a
+  // single session per window, so a reload cannot strand anyone signed in.
+  async function signOut() {
+    if (!isTauri) {
+      setNotice({
+        text: lang === 'ar' ? 'تسجيل الخروج متاح في تطبيق سطح المكتب فقط.' : 'Sign out is available in the desktop app only.',
+        kind: 'error',
+      });
+      return;
+    }
+    try {
+      if (sessionToken) await invoke('logout', { sessionToken });
+    } catch {
+      // An expired token still has to be cleared from the screen.
+    }
+    window.location.reload();
+  }
+
   async function submitAuth(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setAuthBusy(true);
@@ -1298,11 +1336,12 @@ function App() {
         await loadNativeCatalog(sessionToken);
       } else {
         // Browser preview intentionally demonstrates only the interaction flow; it does not persist a real sale.
-        invoiceNo = `NS-${new Date().toISOString().slice(0, 10).replaceAll('-', '')}-${String(invoiceCount + 1).padStart(4, '0')}`;
-        setInvoiceCount((count) => count + 1);
-        setSalesToday((amount) => amount + totals.total);
+        // Browser preview only: nothing is persisted, so the day counters stay
+        // as they are instead of inventing a running total.
+        invoiceNo = 'PREVIEW';
       }
       setLastInvoice(invoiceNo);
+      void refreshDayStats(sessionToken);
       setCart([]);
       setInvoiceDiscountBps(0);
       setDiscountReason('');
@@ -1452,7 +1491,7 @@ function App() {
       <main className="main-area">
         <header className="topbar manager-topbar">
           <div className="manager-top-actions">
-            <button type="button" className="top-icon-button" title={lang === 'ar' ? 'تسجيل الخروج' : 'Sign out'} onClick={() => setNotice({ text: lang === 'ar' ? 'تسجيل الخروج متاح من نافذة التطبيق.' : 'Sign out is available from the app window.', kind: 'success' })}><Icon name="logout" size={17} /></button>
+            <button type="button" className="top-icon-button" title={lang === 'ar' ? 'تسجيل الخروج' : 'Sign out'} aria-label={lang === 'ar' ? 'تسجيل الخروج' : 'Sign out'} onClick={() => void signOut()}><Icon name="logout" size={17} /></button>
             <div className="top-location"><span className="location-avatar">م</span><span>{lang === 'ar' ? 'مصر المعتمدية' : 'El Maamouria, Egypt'}</span></div>
             <button type="button" className="top-icon-button" title={lang === 'ar' ? 'الإشعارات' : 'Notifications'}><Icon name="bell" size={17} /></button>
             <label className="top-search"><Icon name="search" size={16} /><input placeholder={lang === 'ar' ? 'ابحث عن رقم أو اسم عميل...' : 'Search by customer name or number...'} aria-label={lang === 'ar' ? 'بحث' : 'Search'} /></label>
@@ -1518,9 +1557,9 @@ function App() {
           </div>
 
           <section className="stats-row" aria-label="ملخص اليوم">
-            <div className="stat-card"><div className="stat-icon mint"><Icon name="bag" size={17} /></div><div className="stat-copy"><span>{t.today}</span><strong>{money(salesToday, lang)}</strong></div><span className="stat-trend">+12.8%</span></div>
-            <div className="stat-card"><div className="stat-icon lilac"><Icon name="printer" size={17} /></div><div className="stat-copy"><span>{t.invoices}</span><strong>{invoiceCount}</strong></div><span className="stat-note">{lang === 'ar' ? 'منذ ٩ صباحًا' : 'since 9:00 AM'}</span></div>
-            <div className="stat-card"><div className="stat-icon peach"><Icon name="tag" size={17} /></div><div className="stat-copy"><span>{t.average}</span><strong>{money(Math.round(salesToday / Math.max(invoiceCount, 1)), lang)}</strong></div><span className="stat-note">{lang === 'ar' ? 'هذا اليوم' : 'today'}</span></div>
+            <div className="stat-card"><div className="stat-icon mint"><Icon name="bag" size={17} /></div><div className="stat-copy"><span>{t.today}</span><strong>{dayStats ? money(dayStats.grossMinor, lang) : '—'}</strong></div><span className="stat-note">{lang === 'ar' ? 'حتى الآن' : 'so far'}</span></div>
+            <div className="stat-card"><div className="stat-icon lilac"><Icon name="printer" size={17} /></div><div className="stat-copy"><span>{t.invoices}</span><strong>{dayStats ? dayStats.invoiceCount : '—'}</strong></div><span className="stat-note">{lang === 'ar' ? 'اليوم' : 'today'}</span></div>
+            <div className="stat-card"><div className="stat-icon peach"><Icon name="tag" size={17} /></div><div className="stat-copy"><span>{t.average}</span><strong>{dayStats && dayStats.invoiceCount > 0 ? money(Math.round(dayStats.grossMinor / dayStats.invoiceCount), lang) : '—'}</strong></div><span className="stat-note">{lang === 'ar' ? 'هذا اليوم' : 'today'}</span></div>
           </section>
 
           <div className="workspace-grid">
@@ -1614,7 +1653,7 @@ function App() {
             </aside>
           </div>
 
-          <footer className="page-footer"><span><i className="footer-dot" />{t.demoDisclaimer}</span><span>{isTauri ? 'Local database' : t.preview} · {lang === 'ar' ? 'البيانات لا تغادر هذا الجهاز' : 'Data stays on this device'}</span><span className="footer-build">NASEEJ POS <b>0.1.0</b></span></footer>
+          <footer className="page-footer"><span><i className="footer-dot" />{isTauri ? (lang === 'ar' ? 'قاعدة بيانات محلية مشفّرة' : 'Encrypted local database') : t.demoDisclaimer}</span><span>{isTauri ? 'Local database' : t.preview} · {lang === 'ar' ? 'البيانات لا تغادر هذا الجهاز' : 'Data stays on this device'}</span><span className="footer-build">NASEEJ POS <b>0.1.0</b></span></footer>
           </> : <section className="module-workspace">
             <div className="page-heading"><div><div className="eyebrow"><span className="live-dot" />{isTauri ? (lang === 'ar' ? 'قاعدة بيانات محلية' : 'Local database') : t.preview}</div><h1>{sectionTitle}</h1><p>{activeTab === 'inventory' ? (lang === 'ar' ? 'الأرصدة على مستوى SKU مع سجل حركة وتسوية بسبب.' : 'Variant-level balances with an auditable movement ledger.') : activeTab === 'products' ? (lang === 'ar' ? 'أنشئ الصنف ثم كوّن متغيرات المقاس واللون.' : 'Create a product and configure its size/color variants.') : activeTab === 'purchases' ? (lang === 'ar' ? 'الموردون وأوامر التوريد والاستلام الجزئي.' : 'Suppliers, purchase orders, and partial receipts.') : activeTab === 'reports' ? (lang === 'ar' ? 'نطاق زمني، ملخص مبيعات، وتقارير ربح مقيّدة بالصلاحية.' : 'Date range, sales summary, and permission-gated profit reporting.') : activeTab === 'branches' ? (lang === 'ar' ? 'حدود الفروع مرتبطة بالرخصة؛ ويستطيع المالك إسناد الموظفين لكل فرع.' : 'Branch limits are enforced by the license; owners assign staff per branch.') : activeTab === 'backup' ? (lang === 'ar' ? 'نسخ .bkz مشفّر بكلمة مرور مع فحص سلامة ونسخة حماية قبل الاستعادة.' : 'Password-encrypted .bkz backups with integrity checks and a pre-restore safeguard.') : activeTab === 'returns' ? (lang === 'ar' ? 'إرجاع جزئي أو استبدال ذري، مع حفظ حركة المخزون وفرق التسوية.' : 'Partial returns or atomic exchanges with linked stock movements and settlement.') : activeTab === 'imports' ? (lang === 'ar' ? 'استيراد CSV أو XLSX مع معاينة ومراجعة قبل أي كتابة.' : 'Import CSV or XLSX with a preview and review before anything is written.') : (lang === 'ar' ? 'أنشئ حسابات موظفين بصلاحيات مقيدة دون كشف كلمات المرور.' : 'Manage staff accounts with restricted roles; passwords never leave the backend.')}</p></div><div className="date-block"><div className="date-icon"><Icon name={activeTab === 'reports' ? 'chart' : activeTab === 'branches' ? 'branch' : activeTab === 'backup' ? 'backup' : activeTab === 'returns' ? 'return' : 'box'} size={17} /></div><div><span>{lang === 'ar' ? 'نسيج POS' : 'Naseej POS'}</span><strong>{isTauri ? (lang === 'ar' ? 'محلي' : 'Offline') : t.preview}</strong></div></div></div>
             {workspaceError && <div className="module-error" role="alert">{workspaceError}</div>}
