@@ -64,7 +64,8 @@ pub struct StoreCreditRow {
     pub created_at: String,
 }
 
-fn read_settings(db: &Connection, branch_id: &str) -> Result<LoyaltySettings, String> {
+/// The loyalty settings of a branch, or the defaults when unset.
+pub(crate) fn read_settings(db: &Connection, branch_id: &str) -> Result<LoyaltySettings, String> {
     let row: Option<(i64, i64, i64, i64)> = db
         .query_row(
             "SELECT is_enabled, points_per_currency_unit, redeem_value_minor, min_redeem_points
@@ -95,6 +96,93 @@ pub fn points_for_amount(settings: &LoyaltySettings, net_minor: i64) -> i64 {
     }
     let whole_currency = net_minor / 100;
     whole_currency.saturating_mul(settings.points_per_currency_unit)
+}
+
+/// The points a given discount is worth at the configured rate.
+///
+/// A redemption is a number of points, and the money it takes off the bill is
+/// those points times the configured value. Rounding is deliberately downwards:
+/// the shop never gives away more than the points are worth.
+pub fn points_for_discount(settings: &LoyaltySettings, discount_minor: i64) -> i64 {
+    if discount_minor <= 0 || settings.redeem_value_minor <= 0 {
+        return 0;
+    }
+    discount_minor / settings.redeem_value_minor
+}
+
+/// How many of the customer's points may be spent on a bill.
+///
+/// Three rules apply, and the smallest wins: the balance, the minimum the shop
+/// set for a redemption, and the value of the bill itself. A bill of 40 EGP
+/// cannot be paid for with 100 points worth 100 EGP.
+pub fn redeemable_points(settings: &LoyaltySettings, balance: i64, bill_minor: i64) -> i64 {
+    if !settings.is_enabled || balance <= 0 || bill_minor <= 0 || settings.redeem_value_minor <= 0 {
+        return 0;
+    }
+    if balance < settings.min_redeem_points {
+        return 0;
+    }
+    balance.min(bill_minor / settings.redeem_value_minor)
+}
+
+/// Spend points on a completed invoice.
+///
+/// This only writes the `REDEEM` row: the money the redemption took off the
+/// invoice is recorded as `points` on it, and the difference is what the
+/// customer actually pays. A point can never be spent twice because the
+/// balance is the ledger sum and the row is written inside the sale
+/// transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn redeem_points(
+    tx: &Transaction<'_>,
+    branch_id: &str,
+    customer_id: &str,
+    invoice_id: &str,
+    points: i64,
+    net_minor: i64,
+    actor_user_id: &str,
+    now: &str,
+) -> Result<(), String> {
+    if points <= 0 {
+        return Ok(());
+    }
+    let settings = read_settings(tx, branch_id)?;
+    if !settings.is_enabled {
+        return Err("LOYALTY_DISABLED".to_string());
+    }
+    let balance: i64 = tx
+        .query_row(
+            "SELECT COALESCE(SUM(points_delta),0) FROM loyalty_ledger WHERE branch_id=?1 AND customer_id=?2",
+            params![branch_id, customer_id],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    if points > balance {
+        return Err("LOYALTY_POINTS_INSUFFICIENT".to_string());
+    }
+    if points > redeemable_points(&settings, balance, net_minor) {
+        return Err("LOYALTY_REDEMPTION_EXCEEDS_BILL".to_string());
+    }
+    tx.execute(
+        "INSERT INTO loyalty_ledger(id,branch_id,customer_id,invoice_id,points_delta,event_type,reason,actor_user_id,idempotency_key,created_at)
+         VALUES(?1,?2,?3,?4,?5,'REDEEM',?6,?7,?8,?9)",
+        params![
+            Uuid::new_v4().to_string(),
+            branch_id,
+            customer_id,
+            invoice_id,
+            -points,
+            format!(
+                "Redeemed {} points on invoice {}",
+                points, invoice_id
+            ),
+            actor_user_id,
+            format!("loyalty-redeem:{invoice_id}"),
+            now
+        ],
+    )
+    .map_err(db_error)?;
+    Ok(())
 }
 
 /// Write the earning rows for a completed invoice.
@@ -425,6 +513,36 @@ pub fn reverse_points_for_invoice(
     let Some((customer_id, earned)) = row else {
         return Ok(0);
     };
+    // Points spent on the invoice are handed back when the goods are: a
+    // customer who returns everything should not also lose the points the
+    // purchase cost them. A negative balance can therefore not happen from a
+    // refund alone.
+    let spent: i64 = tx
+        .query_row(
+            "SELECT COALESCE(-SUM(points_delta),0) FROM loyalty_ledger
+             WHERE branch_id=?1 AND invoice_id=?2 AND event_type='REDEEM'",
+            params![branch_id, invoice_id],
+            |row| row.get(0),
+        )
+        .map_err(db_error)?;
+    if spent > 0 {
+        tx.execute(
+            "INSERT INTO loyalty_ledger(id,branch_id,customer_id,invoice_id,points_delta,event_type,reason,actor_user_id,idempotency_key,created_at)
+             VALUES(?1,?2,?3,?4,?5,'ADJUST',?6,?7,?8,?9)",
+            params![
+                Uuid::new_v4().to_string(),
+                branch_id,
+                customer_id,
+                invoice_id,
+                spent,
+                "Points restored by a returned invoice",
+                actor_user_id,
+                format!("loyalty-restore:{invoice_id}"),
+                now
+            ],
+        )
+        .map_err(db_error)?;
+    }
     if earned <= 0 {
         // Already reversed; the idempotency key would reject a second row.
         return Ok(0);
@@ -472,6 +590,57 @@ mod tests {
         assert_eq!(points_for_amount(&settings, 99), 0);
         assert_eq!(points_for_amount(&settings, 0), 0);
         assert_eq!(points_for_amount(&settings, -500), 0);
+    }
+
+    #[test]
+    fn a_redemption_is_worth_the_points_times_the_point_value() {
+        let settings = LoyaltySettings {
+            is_enabled: true,
+            points_per_currency_unit: 1,
+            redeem_value_minor: 250,
+            min_redeem_points: 0,
+        };
+        // 12 points at 2.50 EGP each: 30.00 EGP off the bill.
+        assert_eq!(points_for_discount(&settings, 3_000), 12);
+        // A part point is not given away.
+        assert_eq!(points_for_discount(&settings, 2_999), 11);
+        assert_eq!(points_for_discount(&settings, 0), 0);
+    }
+
+    #[test]
+    fn a_redemption_is_capped_by_the_balance_the_minimum_and_the_bill() {
+        let settings = LoyaltySettings {
+            is_enabled: true,
+            points_per_currency_unit: 1,
+            redeem_value_minor: 100,
+            min_redeem_points: 50,
+        };
+        // Balance is the cap.
+        assert_eq!(redeemable_points(&settings, 80, 100_000), 80);
+        // The bill is the cap: 40 EGP cannot absorb 80 points worth 80 EGP.
+        assert_eq!(redeemable_points(&settings, 80, 4_000), 40);
+        // Below the shop's minimum, nothing may be redeemed at all.
+        assert_eq!(redeemable_points(&settings, 40, 100_000), 0);
+        // A switched-off programme redeems nothing.
+        let off = LoyaltySettings {
+            is_enabled: false,
+            ..settings
+        };
+        assert_eq!(redeemable_points(&off, 10_000, 100_000), 0);
+    }
+
+    #[test]
+    fn a_point_discount_is_worth_a_whole_number_of_points() {
+        let settings = LoyaltySettings {
+            is_enabled: true,
+            points_per_currency_unit: 1,
+            redeem_value_minor: 250,
+            min_redeem_points: 0,
+        };
+        // 30.00 EGP off at 2.50 per point is 12 points; part points are not given.
+        assert_eq!(points_for_discount(&settings, 3_000), 12);
+        assert_eq!(points_for_discount(&settings, 2_999), 11);
+        assert_eq!(points_for_discount(&settings, 0), 0);
     }
 
     #[test]

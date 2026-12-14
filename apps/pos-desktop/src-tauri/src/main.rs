@@ -71,6 +71,15 @@ fn main() {
             naseej_pos::imports::preview_import,
             naseej_pos::imports::commit_import,
             naseej_pos::imports::get_import_batches,
+            naseej_pos::ledger::get_day_ledger,
+            naseej_pos::ledger::get_ledger_days,
+            naseej_pos::ledger::record_cash_movement,
+            naseej_pos::ledger::close_day,
+            naseej_pos::ledger::get_stock_count_sheet,
+            naseej_pos::ledger::post_stock_count,
+            naseej_pos::ledger::get_stock_counts,
+            naseej_pos::commands::list_invoices,
+            naseej_pos::commands::list_audit_events,
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Naseej POS");

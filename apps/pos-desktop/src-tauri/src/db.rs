@@ -15,7 +15,8 @@ const MIGRATION_0004: &str = include_str!("../migrations/0004_owner_panel.sql");
 const MIGRATION_0005: &str = include_str!("../migrations/0005_clock_high_water.sql");
 const MIGRATION_0006: &str = include_str!("../migrations/0006_loyalty_and_imports.sql");
 const MIGRATION_0007: &str = include_str!("../migrations/0007_immutable_documents.sql");
-pub const CURRENT_SCHEMA_VERSION: i64 = 7;
+const MIGRATION_0008: &str = include_str!("../migrations/0008_daily_ledger.sql");
+pub const CURRENT_SCHEMA_VERSION: i64 = 8;
 const BRANCH_ID: &str = "00000000-0000-4000-8000-000000000001";
 
 // The SQLCipher configuration
@@ -147,7 +148,7 @@ pub fn open_database(app_data_dir: &Path) -> Result<Connection, String> {
     Ok(connection)
 }
 
-fn apply_migrations(mut connection: Connection) -> Result<Connection, String> {
+pub(crate) fn apply_migrations(mut connection: Connection) -> Result<Connection, String> {
     trace("migrations: checking the schema version");
     let migration_table_exists: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')",
@@ -313,10 +314,58 @@ fn apply_migrations(mut connection: Connection) -> Result<Connection, String> {
             .map_err(|e| format!("MIGRATION_0007_COMMIT:{e}"))?;
         version = 7;
     }
+    if version < 8 {
+        trace("migrations: applying migration 0008");
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Exclusive)
+            .map_err(|e| format!("MIGRATION_0008_BEGIN:{e}"))?;
+        transaction
+            .execute_batch(MIGRATION_0008)
+            .map_err(|e| format!("MIGRATION_0008:{e}"))?;
+        let digest = hex::encode(Sha256::digest(MIGRATION_0008.as_bytes()));
+        transaction
+            .execute(
+                "INSERT INTO schema_migrations(version, checksum, applied_at) VALUES(8, ?1, ?2)",
+                rusqlite::params![digest, Utc::now().to_rfc3339()],
+            )
+            .map_err(|e| format!("MIGRATION_0008_RECORD:{e}"))?;
+        transaction
+            .commit()
+            .map_err(|e| format!("MIGRATION_0008_COMMIT:{e}"))?;
+        version = 8;
+    }
     if version != CURRENT_SCHEMA_VERSION {
         return Err("DB_MIGRATION_STATE_INVALID".to_string());
     }
     Ok(connection)
+}
+
+/// Bring a restored copy of an older database up to the current schema.
+///
+/// A backup taken before an upgrade still has to be restorable: an owner who
+/// installs a new release must be able to fall back to yesterday's file. The
+/// migrations are therefore applied to the *temporary copy* that was opened
+/// for the restore, never to the live database, and a copy stamped with a
+/// newer schema than this build understands is refused instead of guessed at.
+pub(crate) fn upgrade_schema(connection: Connection) -> Result<Connection, String> {
+    let version: i64 = connection
+        .query_row(
+            "SELECT COALESCE(MAX(version),0) FROM schema_migrations",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|_| "BACKUP_SCHEMA_INVALID".to_string())?;
+    if version == 0 {
+        return Err("BACKUP_SCHEMA_INVALID".to_string());
+    }
+    if version > CURRENT_SCHEMA_VERSION {
+        return Err("BACKUP_SCHEMA_NEWER_THAN_APP".to_string());
+    }
+    if version == CURRENT_SCHEMA_VERSION {
+        return Ok(connection);
+    }
+    trace("restore: upgrading a backup to the current schema");
+    apply_migrations(connection)
 }
 
 pub fn load_database_key(app_data_dir: &Path) -> Result<Zeroizing<[u8; 32]>, String> {

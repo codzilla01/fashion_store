@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import OwnerPanel from './OwnerPanel';
-import StoreDashboard, { type ManagerSection } from './StoreDashboard';
+import DayBook from './DayBook';
+import StockCount from './StockCount';
 import type { Lang } from './lang';
 import { computeInvoiceTotals, invoiceTax, invoiceTotal, settlePayments } from './totals';
+import { redemptionFor } from './ledger';
 
 /** The two colour themes. The dark theme swaps the CSS custom properties. */
 type Theme = 'light' | 'dark';
@@ -52,8 +54,7 @@ type AuthResult = { sessionToken: string; displayName: string; branchId: string 
 type AppStatus = { needsOwnerSetup: boolean; taxConfigurationRequired: boolean; taxEnabled: boolean; taxRateBps: number; pricesIncludeTax: boolean | null };
 type LicenseStatus = { valid: boolean; statusCode: string; deviceFingerprint: string | null; licenseId: string | null; customerId: string | null; planCode: string | null; expiresAtUtc: string | null; features: string[]; limits: Record<string, number>; publicKeyConfigured: boolean; localTrial: boolean; gracePeriod: boolean; graceExpiresAtUtc: string | null; productionBuild: boolean };
 type ActivationRequest = { schema_version: number; request_id: string; product: string; app_version: string; requested_at_utc: string; device_fingerprint: string };
-type WorkspaceTab = 'manager' | 'sale' | 'inventory' | 'products' | 'purchases' | 'reports' | 'users' | 'branches' | 'backup' | 'returns' | 'imports';
-type PosTarget = 'sale' | 'products' | 'users' | 'reports' | 'branches' | 'backup';
+type WorkspaceTab = 'ledger' | 'sale' | 'inventory' | 'products' | 'purchases' | 'reports' | 'users' | 'branches' | 'backup' | 'returns' | 'imports' | 'stockcount';
 type LoyaltySettings = { isEnabled: boolean; pointsPerCurrencyUnit: number; redeemValueMinor: number; minRedeemPoints: number };
 type LoyaltyBalance = { customerId: string; points: number; valueMinor: number; settings: LoyaltySettings };
 type StoreCreditRow = { id: string; customerId: string; issuedMinor: number; spentMinor: number; remainingMinor: number; returnDocumentId: string | null; createdAt: string };
@@ -82,7 +83,7 @@ type NativeCatalogItem = { id: string; nameAr: string; nameEn: string; categoryA
 
 const words = {
   ar: {
-    sale: 'نقطة البيع', inventory: 'المخزون', products: 'الأصناف', purchases: 'المشتريات', reports: 'التقارير', users: 'المستخدمون', branches: 'الفروع', backup: 'النسخ الاحتياطي', returns: 'المرتجعات والاستبدال', imports: 'استيراد البيانات',
+    sale: 'نقطة البيع', ledger: 'دفتر اليوم', stockcount: 'جرد المخزون', inventory: 'المخزون', products: 'الأصناف', purchases: 'المشتريات', reports: 'التقارير', users: 'المستخدمون', branches: 'الفروع', backup: 'النسخ الاحتياطي', returns: 'المرتجعات والاستبدال', imports: 'استيراد البيانات',
     title: 'نقطة البيع', subtitle: 'ابدأ فاتورة جديدة — امسح الباركود أو ابحث عن الصنف',
     search: 'ابحث بالاسم، SKU أو امسح الباركود...', searchHint: 'F2 للبحث',
     all: 'الكل', shirts: 'قمصان', trousers: 'بناطيل', dresses: 'فساتين', jackets: 'جاكيتات', basics: 'أساسيات',
@@ -103,7 +104,7 @@ const words = {
     paymentsNote: 'يمكن تقسيم الدفع بين النقدي والبطاقة والمحفظة', units: 'قطعة', currency: 'ج.م',
   },
   en: {
-    sale: 'Point of sale', inventory: 'Inventory', products: 'Products', purchases: 'Purchases', reports: 'Reports', users: 'Users', branches: 'Branches', backup: 'Backup & restore', returns: 'Returns & exchanges', imports: 'Data import',
+    sale: 'Point of sale', ledger: 'Day book', stockcount: 'Stock count', inventory: 'Inventory', products: 'Products', purchases: 'Purchases', reports: 'Reports', users: 'Users', branches: 'Branches', backup: 'Backup & restore', returns: 'Returns & exchanges', imports: 'Data import',
     title: 'Point of sale', subtitle: 'Start a new sale — scan a barcode or search the catalog',
     search: 'Search name, SKU, or scan a barcode...', searchHint: 'F2 to search',
     all: 'All items', shirts: 'Shirts', trousers: 'Trousers', dresses: 'Dresses', jackets: 'Jackets', basics: 'Basics',
@@ -340,8 +341,7 @@ function App() {
   const [sessionToken, setSessionToken] = useState('');
   const [desktopName, setDesktopName] = useState('');
   const [catalogItems, setCatalogItems] = useState<Product[]>(products);
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>('manager');
-  const [managerSection, setManagerSection] = useState<ManagerSection>('overview');
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('ledger');
   const [catalogSetup, setCatalogSetup] = useState<CatalogSetupOptions | null>(null);
   const [inventoryRows, setInventoryRows] = useState<NativeInventoryRow[]>([]);
   const [workspaceBusy, setWorkspaceBusy] = useState(false);
@@ -393,6 +393,7 @@ function App() {
   const [loyaltySettings, setLoyaltySettings] = useState<LoyaltySettings>({ isEnabled: false, pointsPerCurrencyUnit: 1, redeemValueMinor: 100, minRedeemPoints: 0 });
   const [loyaltyForm, setLoyaltyForm] = useState({ enabled: false, pointsPerCurrencyUnit: '1', redeemValue: '1', minRedeemPoints: '0' });
   const [customerLoyalty, setCustomerLoyalty] = useState<LoyaltyBalance | null>(null);
+  const [pointsToRedeem, setPointsToRedeem] = useState('');
   const [storeCredits, setStoreCredits] = useState<StoreCreditRow[]>([]);
   const [loyaltyPhone, setLoyaltyPhone] = useState('');
   const [importPreview, setImportPreview] = useState<ImportPreview | null>(null);
@@ -404,14 +405,11 @@ function App() {
   const searchRef = useRef<HTMLInputElement>(null);
   const t = words[lang];
   const dir = lang === 'ar' ? 'rtl' : 'ltr';
-  const managerLabels: Record<ManagerSection, string> = {
-    overview: lang === 'ar' ? 'نظرة عامة' : 'Overview',
-    orders: lang === 'ar' ? 'الطلبات' : 'Orders',
-    support: lang === 'ar' ? 'رسائل الدعم' : 'Support messages',
-    activity: lang === 'ar' ? 'سجل النشاط' : 'Activity log',
-  };
-  const managerMode = activeTab === 'manager';
-  const sectionTitle = managerMode ? managerLabels[managerSection] : t[activeTab];
+  const sectionTitle = activeTab === 'stockcount'
+    ? (lang === 'ar' ? 'جرد المخزون' : 'Stock count')
+    : activeTab === 'ledger'
+      ? (lang === 'ar' ? 'دفتر اليوم' : 'Day book')
+      : t[activeTab];
 
   // The theme is a device preference, not a store setting: it is stored in the
   // browser profile so it survives restarts without touching the database.
@@ -513,8 +511,43 @@ function App() {
     pricesIncludeTax,
   ), [cart, invoiceDiscountBps, pricesIncludeTax, taxRateBps]);
 
+  // A redemption is priced at the point value the owner configured, and it can
+  // never exceed the bill or the balance. The backend rechecks both.
+  const redeemableBalance = customerLoyalty && customerLoyalty.settings.isEnabled
+    ? customerLoyalty.points
+    : 0;
+  const redemption = redemptionFor({
+    requested: Math.trunc(Number(pointsToRedeem) || 0),
+    balance: redeemableBalance,
+    billMinor: totals.total,
+    redeemValueMinor: customerLoyalty?.settings.redeemValueMinor ?? 0,
+    minRedeemPoints: customerLoyalty?.settings.minRedeemPoints ?? 0,
+  });
+  const appliedPoints = redemption.points;
+  const redemptionMinor = redemption.discountMinor;
+  // What the customer still has to hand over after the points.
+  const amountDue = redemption.dueMinor;
+  // The cap shown next to the field: the smaller of the balance and what is
+  // still open on the bill, using the same rule the sale is committed with.
+  const maxRedeemablePoints = redemptionFor({
+    requested: 10_000_000,
+    balance: redeemableBalance,
+    billMinor: totals.total,
+    redeemValueMinor: customerLoyalty?.settings.redeemValueMinor ?? 0,
+    minRedeemPoints: customerLoyalty?.settings.minRedeemPoints ?? 0,
+  }).points;
   const paid = payments.reduce((sum, row) => sum + row.amountMinor, 0);
-  const remaining = totals.total - paid;
+  const remaining = amountDue - paid;
+  // The till accepts the sale when it can be settled: the non-cash part must
+  // match exactly, and cash may be tendered above the total (the difference is
+  // the change handed back). This is the same rule the backend applies.
+  const settlement = (() => {
+    try {
+      return settlePayments(payments, amountDue);
+    } catch {
+      return null;
+    }
+  })();
   const manualDiscountUsed = invoiceDiscountBps > 0 || cart.some((line) => line.discountBps > 0);
   const selectedReturnLines = (returnableInvoice?.lines ?? []).flatMap((line) => {
     const selection = returnSelections[line.invoiceLineId];
@@ -543,8 +576,8 @@ function App() {
   }
 
   useEffect(() => {
-    setPayments((current) => current.length === 1 ? [{ ...current[0], amountMinor: totals.total }] : current);
-  }, [totals.total]);
+    setPayments((current) => current.length === 1 ? [{ ...current[0], amountMinor: amountDue }] : current);
+  }, [amountDue]);
 
   useEffect(() => {
     if (!notice) return;
@@ -701,14 +734,12 @@ function App() {
   }
 
   async function openWorkspaceTab(tab: WorkspaceTab) {
-    if (tab === 'manager') {
-      setActiveTab('manager');
-      setManagerSection('overview');
-      return;
-    }
     setActiveTab(tab);
     setWorkspaceError('');
     if (!isTauri) {
+      if (tab === 'stockcount') {
+        setWorkspaceError(lang === 'ar' ? 'الجرد متاح في تطبيق سطح المكتب فقط.' : 'Stock counting is available in the desktop app only.');
+      }
       if (tab === 'inventory') {
         setInventoryRows(catalogItems.flatMap((product) => product.variants.map((variant) => ({
           variantId: variant.id, sku: variant.sku, barcode: variant.barcode, productNameAr: product.nameAr, productNameEn: product.nameEn,
@@ -1228,7 +1259,7 @@ function App() {
       showNotice(t.needItems);
       return;
     }
-    if (paid !== totals.total) {
+    if (!settlement) {
       showNotice(t.needPayment);
       return;
     }
@@ -1240,7 +1271,7 @@ function App() {
     try {
       // The till settles the payments itself so the cashier sees the change
       // before the sale is posted, using the same rule as the backend.
-      const settled = settlePayments(payments, totals.total);
+      const settled = settlement;
       let invoiceNo = '';
       // Cash tendered above the total is handed back, and the invoice is
       // recorded at its total only.
@@ -1255,6 +1286,7 @@ function App() {
             lines: cart.map((line) => ({ variant_id: line.variant.id, quantity: line.quantity, item_discount_bps: line.discountBps })),
             invoice_discount_bps: invoiceDiscountBps,
             discount_reason: discountReason.trim() || null,
+            redeem_points: appliedPoints > 0 ? appliedPoints : null,
             payments: settled.applied.map((payment) => ({ method: payment.method, amount_minor: payment.amountMinor })),
           },
         });
@@ -1275,6 +1307,8 @@ function App() {
       setInvoiceDiscountBps(0);
       setDiscountReason('');
       setPayments([{ id: `pay-${Date.now()}`, method: 'CASH', amountMinor: 0 }]);
+      setPointsToRedeem('');
+      if (selectedCustomer) void loadLoyalty(selectedCustomer.id);
       showNotice(
         changeDue > 0
           ? `${t.saleDone} · ${invoiceNo} · ${t.changeDue} ${money(changeDue, lang)}`
@@ -1375,7 +1409,7 @@ function App() {
   }
 
   return (
-    <div className={`app-shell ${managerMode ? 'manager-mode' : ''}`} dir={dir}>
+    <div className="app-shell manager-mode" dir={dir}>
       <aside className="side-rail manager-sidebar">
         <button
           type="button"
@@ -1388,42 +1422,18 @@ function App() {
         </button>
 
         <div className="sidebar-scroll">
-          <button
-            type="button"
-            className={`nav-button ${managerMode && managerSection === 'overview' ? 'active' : ''}`}
-            onClick={() => { setActiveTab('manager'); setManagerSection('overview'); }}
-          ><Icon name="home" size={17} />{lang === 'ar' ? 'نظرة عامة' : 'Overview'}</button>
-          <button
-            type="button"
-            className={`nav-button ${managerMode && managerSection === 'orders' ? 'active' : ''}`}
-            onClick={() => { setActiveTab('manager'); setManagerSection('orders'); }}
-          ><Icon name="cart" size={17} />{lang === 'ar' ? 'الطلبات' : 'Orders'}<span className="nav-badge">1</span></button>
+          <button type="button" className={`nav-button ${activeTab === 'ledger' ? 'active' : ''}`} onClick={() => void openWorkspaceTab('ledger')}><Icon name="home" size={17} />{lang === 'ar' ? 'دفتر اليوم' : 'Day book'}</button>
           <button type="button" className={`nav-button ${activeTab === 'products' ? 'active' : ''}`} onClick={() => void openWorkspaceTab('products')}><Icon name="boxes" size={17} />{lang === 'ar' ? 'المنتجات والمخزون' : 'Products & inventory'}</button>
           <button type="button" className={`nav-button ${activeTab === 'inventory' ? 'active' : ''}`} onClick={() => void openWorkspaceTab('inventory')}><Icon name="box" size={17} />{t.inventory}</button>
+          <button type="button" className={`nav-button ${activeTab === 'stockcount' ? 'active' : ''}`} onClick={() => void openWorkspaceTab('stockcount')}><Icon name="grid" size={17} />{lang === 'ar' ? 'جرد المخزون' : 'Stock count'}</button>
           <button type="button" className={`nav-button ${activeTab === 'purchases' ? 'active' : ''}`} onClick={() => void openWorkspaceTab('purchases')}><Icon name="wallet" size={17} />{t.purchases}</button>
           <button type="button" className={`nav-button ${activeTab === 'returns' ? 'active' : ''}`} onClick={() => void openWorkspaceTab('returns')}><Icon name="return" size={17} />{t.returns}</button>
           <button type="button" className={`nav-button ${activeTab === 'users' ? 'active' : ''}`} onClick={() => void openWorkspaceTab('users')}><Icon name="users" size={17} />{lang === 'ar' ? 'العملاء والحسابات' : 'Customers & accounts'}</button>
-          <button
-            type="button"
-            className={`nav-button ${managerMode && managerSection === 'support' ? 'active' : ''}`}
-            onClick={() => { setActiveTab('manager'); setManagerSection('support'); }}
-          ><Icon name="message" size={17} />{lang === 'ar' ? 'رسائل الدعم' : 'Support messages'}<span className="nav-badge">3</span></button>
-          <button type="button" className={`nav-button ${activeTab === 'products' ? 'active' : ''}`} onClick={() => void openWorkspaceTab('products')}><Icon name="ruler" size={17} />{lang === 'ar' ? 'خيارات الحجم' : 'Size options'}</button>
           <button type="button" className={`nav-button ${activeTab === 'reports' ? 'active' : ''}`} onClick={() => void openWorkspaceTab('reports')}><Icon name="chart" size={17} />{t.reports}</button>
 
           <div className="nav-divider" />
 
           <button type="button" className={`nav-button ${activeTab === 'branches' ? 'active' : ''}`} onClick={() => void openWorkspaceTab('branches')}><Icon name="settings" size={17} />{lang === 'ar' ? 'إدارة المتجر' : 'Store settings'}</button>
-          <button
-            type="button"
-            className={`nav-button ${managerMode && managerSection === 'activity' ? 'active' : ''}`}
-            onClick={() => { setActiveTab('manager'); setManagerSection('activity'); }}
-          ><Icon name="activity" size={17} />{lang === 'ar' ? 'سجل النشاط' : 'Activity log'}</button>
-          <button
-            type="button"
-            className={`nav-button ${managerMode && managerSection === 'support' ? 'active' : ''}`}
-            onClick={() => { setActiveTab('manager'); setManagerSection('support'); }}
-          ><Icon name="inbox" size={17} />{lang === 'ar' ? 'صندوق الرسائل المحلي' : 'Local message inbox'}</button>
           <button type="button" className={`nav-button ${activeTab === 'imports' ? 'active' : ''}`} onClick={() => void openWorkspaceTab('imports')}><Icon name="boxes" size={17} />{lang === 'ar' ? 'استيراد البيانات' : 'Data import'}</button>
           <button type="button" className={`nav-button ${activeTab === 'backup' ? 'active' : ''}`} onClick={() => void openWorkspaceTab('backup')}><Icon name="archive" size={17} />{t.backup}</button>
         </div>
@@ -1489,11 +1499,17 @@ function App() {
         )}
 
         <div className="page-content">
-          {managerMode ? (
-            <StoreDashboard
-              section={managerSection}
-              onSectionChange={setManagerSection}
-              onNavigate={(tab: PosTarget) => void openWorkspaceTab(tab)}
+          {activeTab === 'ledger' ? (
+            <DayBook
+              sessionToken={sessionToken}
+              lang={lang}
+              notify={(text, kind) => setNotice({ text, kind })}
+            />
+          ) : activeTab === 'stockcount' ? (
+            <StockCount
+              sessionToken={sessionToken}
+              lang={lang}
+              notify={(text, kind) => setNotice({ text, kind })}
             />
           ) : activeTab === 'sale' ? <>
           <div className="page-heading">
@@ -1543,6 +1559,36 @@ function App() {
             <aside className="cart-panel">
               <div className="cart-heading"><div><div className="cart-title-line"><h2>{t.cart}</h2><span className="cart-count">{itemCount}</span></div><p>{lastInvoice === '—' ? (lang === 'ar' ? 'فاتورة جديدة' : 'New invoice') : `${lang === 'ar' ? 'آخر فاتورة' : 'Last receipt'}: ${lastInvoice}`}</p></div><button className="more-button" aria-label="المزيد">•••</button></div>
               <div className="customer-strip"><div className="customer-avatar"><Icon name="user" size={17} /></div><div><strong>{selectedCustomer?.name ?? t.customer}</strong><small>{selectedCustomer?.phone ?? (lang === 'ar' ? 'احفظ سجل المشتريات والنقاط' : 'Purchase history and loyalty')}</small></div>{selectedCustomer ? <button className="add-customer" onClick={() => setSelectedCustomer(null)}><Icon name="close" size={15} />{lang === 'ar' ? 'إزالة' : 'Remove'}</button> : <button className="add-customer" onClick={() => { setCustomerMessage(''); setCustomerModalOpen(true); }}><Icon name="plus" size={15} />{t.addCustomer}</button>}</div>
+              {customerLoyalty && customerLoyalty.settings.isEnabled && (
+                <div className="loyalty-redeem">
+                  <div className="loyalty-redeem-copy">
+                    <Icon name="tag" size={15} />
+                    <span>
+                      {lang === 'ar'
+                        ? `${redeemableBalance} نقطة${customerLoyalty.settings.minRedeemPoints ? ` (أقل استبدال ${customerLoyalty.settings.minRedeemPoints})` : ''}`
+                        : `${redeemableBalance} points${customerLoyalty.settings.minRedeemPoints ? ` (minimum ${customerLoyalty.settings.minRedeemPoints})` : ''}`}
+                    </span>
+                  </div>
+                  <label className="loyalty-redeem-input">
+                    <span>{lang === 'ar' ? 'استبدال نقاط' : 'Redeem points'}</span>
+                    <input
+                      type="number"
+                      min="0"
+                      step="1"
+                      max={maxRedeemablePoints}
+                      value={pointsToRedeem}
+                      onChange={(event) => setPointsToRedeem(event.target.value)}
+                      placeholder="0"
+                    />
+                  </label>
+                  {maxRedeemablePoints > 0 && (
+                    <button type="button" className="loyalty-redeem-all" onClick={() => setPointsToRedeem(String(maxRedeemablePoints))}>
+                      {lang === 'ar' ? `استخدم ${maxRedeemablePoints}` : `Use ${maxRedeemablePoints}`}
+                    </button>
+                  )}
+                  {redemptionMinor > 0 && <span className="loyalty-redeem-value">− {money(redemptionMinor, lang)}</span>}
+                </div>
+              )}
 
               <div className={`cart-lines ${cart.length === 0 ? 'is-empty' : ''}`}>
                 {cart.length === 0 ? <div className="empty-state"><div className="empty-bag"><Icon name="bag" size={24} /></div><strong>{t.empty}</strong><span>{t.emptyHint}</span></div> : cart.map((line) => <div className="cart-line" key={line.variant.id}>
@@ -1562,15 +1608,15 @@ function App() {
                 <div className="remaining-row"><span>{t.remaining}</span><strong className={remaining === 0 ? 'paid' : remaining < 0 ? 'overpaid' : ''}>{money(Math.abs(remaining), lang)}{remaining < 0 ? (lang === 'ar' ? ' زيادة' : ' over') : ''}</strong></div>
               </div>
 
-              <div className="totals-block"><div className="total-row"><span>{t.subtotal}</span><span>{money(totals.subtotal, lang)}</span></div><div className="total-row discount-total"><span>{t.discounts}</span><span>− {money(totals.discount, lang)}</span></div>{taxEnabled && <div className="total-row"><span>{pricesIncludeTax ? t.tax : (lang === 'ar' ? 'الضريبة' : 'Tax')}</span><span>{money(totals.tax, lang)}</span></div>}<div className="total-row due-row"><strong>{t.total}</strong><strong>{money(totals.total, lang)}</strong></div></div>
-              <button className="checkout-button" onClick={completeSale} disabled={!cart.length}><span className="checkout-check"><Icon name="check" size={18} /></span><span>{t.complete}</span><strong>{money(totals.total, lang)}</strong></button>
+              <div className="totals-block"><div className="total-row"><span>{t.subtotal}</span><span>{money(totals.subtotal, lang)}</span></div><div className="total-row discount-total"><span>{t.discounts}</span><span>− {money(totals.discount, lang)}</span></div>{taxEnabled && <div className="total-row"><span>{pricesIncludeTax ? t.tax : (lang === 'ar' ? 'الضريبة' : 'Tax')}</span><span>{money(totals.tax, lang)}</span></div>}{redemptionMinor > 0 && <div className="total-row loyalty-row"><span>{lang === 'ar' ? `نقاط مستبدلة (${appliedPoints})` : `Points redeemed (${appliedPoints})`}</span><span>− {money(redemptionMinor, lang)}</span></div>}<div className="total-row due-row"><strong>{t.total}</strong><strong>{money(amountDue, lang)}</strong></div></div>
+              <button className="checkout-button" onClick={completeSale} disabled={!cart.length || !settlement}><span className="checkout-check"><Icon name="check" size={18} /></span><span>{t.complete}</span><strong>{money(amountDue, lang)}</strong></button>
               <button className="print-button" onClick={() => void printLastInvoice()} disabled={!lastInvoiceId}><Icon name="printer" size={16} />{t.print}<kbd>F4</kbd></button>
             </aside>
           </div>
 
           <footer className="page-footer"><span><i className="footer-dot" />{t.demoDisclaimer}</span><span>{isTauri ? 'Local database' : t.preview} · {lang === 'ar' ? 'البيانات لا تغادر هذا الجهاز' : 'Data stays on this device'}</span><span className="footer-build">NASEEJ POS <b>0.1.0</b></span></footer>
           </> : <section className="module-workspace">
-            <div className="page-heading"><div><div className="eyebrow"><span className="live-dot" />{isTauri ? (lang === 'ar' ? 'قاعدة بيانات محلية' : 'Local database') : t.preview}</div><h1>{t[activeTab]}</h1><p>{activeTab === 'inventory' ? (lang === 'ar' ? 'الأرصدة على مستوى SKU مع سجل حركة وتسوية بسبب.' : 'Variant-level balances with an auditable movement ledger.') : activeTab === 'products' ? (lang === 'ar' ? 'أنشئ الصنف ثم كوّن متغيرات المقاس واللون.' : 'Create a product and configure its size/color variants.') : activeTab === 'purchases' ? (lang === 'ar' ? 'الموردون وأوامر التوريد والاستلام الجزئي.' : 'Suppliers, purchase orders, and partial receipts.') : activeTab === 'reports' ? (lang === 'ar' ? 'نطاق زمني، ملخص مبيعات، وتقارير ربح مقيّدة بالصلاحية.' : 'Date range, sales summary, and permission-gated profit reporting.') : activeTab === 'branches' ? (lang === 'ar' ? 'حدود الفروع مرتبطة بالرخصة؛ ويستطيع المالك إسناد الموظفين لكل فرع.' : 'Branch limits are enforced by the license; owners assign staff per branch.') : activeTab === 'backup' ? (lang === 'ar' ? 'نسخ .bkz مشفّر بكلمة مرور مع فحص سلامة ونسخة حماية قبل الاستعادة.' : 'Password-encrypted .bkz backups with integrity checks and a pre-restore safeguard.') : activeTab === 'returns' ? (lang === 'ar' ? 'إرجاع جزئي أو استبدال ذري، مع حفظ حركة المخزون وفرق التسوية.' : 'Partial returns or atomic exchanges with linked stock movements and settlement.') : activeTab === 'imports' ? (lang === 'ar' ? 'استيراد CSV أو XLSX مع معاينة ومراجعة قبل أي كتابة.' : 'Import CSV or XLSX with a preview and review before anything is written.') : (lang === 'ar' ? 'أنشئ حسابات موظفين بصلاحيات مقيدة دون كشف كلمات المرور.' : 'Manage staff accounts with restricted roles; passwords never leave the backend.')}</p></div><div className="date-block"><div className="date-icon"><Icon name={activeTab === 'reports' ? 'chart' : activeTab === 'branches' ? 'branch' : activeTab === 'backup' ? 'backup' : activeTab === 'returns' ? 'return' : 'box'} size={17} /></div><div><span>{lang === 'ar' ? 'نسيج POS' : 'Naseej POS'}</span><strong>{isTauri ? (lang === 'ar' ? 'محلي' : 'Offline') : t.preview}</strong></div></div></div>
+            <div className="page-heading"><div><div className="eyebrow"><span className="live-dot" />{isTauri ? (lang === 'ar' ? 'قاعدة بيانات محلية' : 'Local database') : t.preview}</div><h1>{sectionTitle}</h1><p>{activeTab === 'inventory' ? (lang === 'ar' ? 'الأرصدة على مستوى SKU مع سجل حركة وتسوية بسبب.' : 'Variant-level balances with an auditable movement ledger.') : activeTab === 'products' ? (lang === 'ar' ? 'أنشئ الصنف ثم كوّن متغيرات المقاس واللون.' : 'Create a product and configure its size/color variants.') : activeTab === 'purchases' ? (lang === 'ar' ? 'الموردون وأوامر التوريد والاستلام الجزئي.' : 'Suppliers, purchase orders, and partial receipts.') : activeTab === 'reports' ? (lang === 'ar' ? 'نطاق زمني، ملخص مبيعات، وتقارير ربح مقيّدة بالصلاحية.' : 'Date range, sales summary, and permission-gated profit reporting.') : activeTab === 'branches' ? (lang === 'ar' ? 'حدود الفروع مرتبطة بالرخصة؛ ويستطيع المالك إسناد الموظفين لكل فرع.' : 'Branch limits are enforced by the license; owners assign staff per branch.') : activeTab === 'backup' ? (lang === 'ar' ? 'نسخ .bkz مشفّر بكلمة مرور مع فحص سلامة ونسخة حماية قبل الاستعادة.' : 'Password-encrypted .bkz backups with integrity checks and a pre-restore safeguard.') : activeTab === 'returns' ? (lang === 'ar' ? 'إرجاع جزئي أو استبدال ذري، مع حفظ حركة المخزون وفرق التسوية.' : 'Partial returns or atomic exchanges with linked stock movements and settlement.') : activeTab === 'imports' ? (lang === 'ar' ? 'استيراد CSV أو XLSX مع معاينة ومراجعة قبل أي كتابة.' : 'Import CSV or XLSX with a preview and review before anything is written.') : (lang === 'ar' ? 'أنشئ حسابات موظفين بصلاحيات مقيدة دون كشف كلمات المرور.' : 'Manage staff accounts with restricted roles; passwords never leave the backend.')}</p></div><div className="date-block"><div className="date-icon"><Icon name={activeTab === 'reports' ? 'chart' : activeTab === 'branches' ? 'branch' : activeTab === 'backup' ? 'backup' : activeTab === 'returns' ? 'return' : 'box'} size={17} /></div><div><span>{lang === 'ar' ? 'نسيج POS' : 'Naseej POS'}</span><strong>{isTauri ? (lang === 'ar' ? 'محلي' : 'Offline') : t.preview}</strong></div></div></div>
             {workspaceError && <div className="module-error" role="alert">{workspaceError}</div>}
             {workspaceBusy && <div className="module-loading"><span />{lang === 'ar' ? 'جارٍ الحفظ أو التحميل…' : 'Loading or saving…'}</div>}
             {activeTab === 'inventory' && <div className="module-grid">

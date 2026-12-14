@@ -629,3 +629,110 @@
   .top-location, .manager-top-account > span:not(.account-avatar) { display: none; }
   .top-search { width: 140px; }
 }
+
+/* ---- Day book and stock count ------------------------------------------- */
+/* Both pages are built from the manager cards, so only the parts that are
+   specific to them are styled here. */
+
+.daybook-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.daybook-controls input[type="date"] {
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--mg-line);
+  border-radius: 9px;
+  background: #fff;
+  color: var(--mg-ink);
+  font-family: inherit;
+  font-size: 11px;
+}
+.daybook-controls .manager-refresh:first-child svg,
+.daybook-controls .manager-refresh:nth-child(3) svg { transform: rotate(180deg); }
+
+.daybook-banner {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 11px 15px;
+  border-radius: 11px;
+  font-size: 11px;
+  border: 1px solid var(--mg-line);
+  background: #f8faf9;
+  color: var(--mg-ink-2);
+}
+.daybook-banner.balanced { background: #f1f8f3; border-color: #cfe6d7; color: #1b7158; }
+.daybook-banner.variance { background: #fff9ed; border-color: #f1e8d3; color: #826c45; }
+.daybook-banner.open { background: #f6f8fb; border-color: #e3e9f1; color: #4b5b70; }
+
+.daybook-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 16px; }
+@media (max-width: 1100px) { .daybook-grid { grid-template-columns: minmax(0, 1fr); } }
+
+.daybook-ledger-lines { margin: 0; padding: 8px 19px 16px; display: flex; flex-direction: column; gap: 2px; }
+.daybook-ledger-lines > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 9px 0;
+  border-bottom: 1px dashed var(--mg-line);
+  font-size: 11px;
+}
+.daybook-ledger-lines > div:last-child { border-bottom: 0; }
+.daybook-ledger-lines dt { color: var(--mg-muted); }
+.daybook-ledger-lines dd { margin: 0; font-weight: 700; color: var(--mg-ink); font-variant-numeric: tabular-nums; }
+.daybook-ledger-lines > div.total { border-top: 1px solid var(--mg-line); border-bottom: 0; margin-top: 4px; padding-top: 12px; }
+.daybook-ledger-lines > div.total dd { font-size: 13px; }
+
+.positive { color: #1b7158 !important; }
+.negative { color: #a8402f !important; }
+
+.daybook-cash-form,
+.daybook-close-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0 19px 16px;
+  padding: 14px;
+  border: 1px solid var(--mg-line);
+  border-radius: 12px;
+  background: var(--mg-surface-2, #fbfcfb);
+}
+.daybook-cash-form label,
+.daybook-close-form label { display: flex; flex-direction: column; gap: 6px; font-size: 10px; color: var(--mg-muted); }
+.daybook-cash-form input,
+.daybook-cash-form select,
+.daybook-close-form input,
+.daybook-close-form textarea {
+  padding: 9px 10px;
+  border: 1px solid var(--mg-line);
+  border-radius: 9px;
+  background: #fff;
+  font-family: inherit;
+  font-size: 11px;
+  color: var(--mg-ink);
+}
+.daybook-close-form textarea { resize: vertical; }
+.daybook-close-form .danger-submit { background: #a8402f; }
+.daybook-close-form .danger-submit:hover { background: #8f3527; }
+
+.stock-count-table .count-input {
+  width: 78px;
+  padding: 6px 8px;
+  border: 1px solid var(--mg-line);
+  border-radius: 8px;
+  font-family: inherit;
+  font-size: 11px;
+  color: var(--mg-ink);
+  text-align: center;
+}
+.stock-count-table .count-input:focus { outline: 2px solid #cfe3d7; border-color: #9fc6ae; }
+.stock-count-table tr.variance-row td { background: #fffdf7; }
+
+/* The opening float is counted once per day; the cash form marks it. */
+.daybook-float-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 9px;
+  color: #5b6675;
+}
+.daybook-float-toggle input { width: 13px; height: 13px; accent-color: #28684e; }
