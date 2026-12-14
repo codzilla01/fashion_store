@@ -10,7 +10,7 @@
 |---|---|---|
 | بناء الواجهة | ✅ | `npm run build` ينجح في CI |
 | اختبارات المخطط | ✅ | 29 اختبارًا في `tests/test_schema_smoke.py` |
-| الفاتورة والواجهة ودفتر اليوم | ✅ | 37 اختبارًا في `npm test` (vitest + jsdom) |
+| الفاتورة والواجهة ودفتر اليوم | ✅ | 38 اختبارًا في `npm test` (vitest + jsdom) |
 | بناء Rust + Clippy | ✅ | `cargo check` / `cargo fmt` / `cargo clippy` في CI |
 | SQLCipher وDPAPI على Windows | ✅ مُقاس | `cargo test --test windows_security` على `windows-latest` |
 | النسخ الاحتياطي `.bkz` | ✅ مُقاس | اختبار إنشاء/استعادة + كلمة مرور خاطئة مرفوضة |

@@ -71,3 +71,21 @@ describe('the till', () => {
   });
 });
 
+
+describe('the day figures on the till', () => {
+  it('shows a dash instead of an invented day when there is no backend', async () => {
+    const user = userEvent.setup();
+    const { container } = render(<App />);
+    await user.click(screen.getByRole('button', { name: 'EN' }));
+    await user.click(screen.getByRole('button', { name: /Open store|عرض المتجر/i }));
+
+    // The three cards used to be seeded with 7,240 EGP, 23 invoices and a
+    // "+12.8%" trend. In the preview there is no ledger to read, so they must
+    // say so rather than show a day the shop never had.
+    const statValues = [...container.querySelectorAll('.stat-card .stat-copy strong')].map((node) => node.textContent);
+    expect(statValues.length).toBe(3);
+    expect(statValues.every((value) => value === '—')).toBe(true);
+    expect(container.textContent).not.toContain('7,240');
+    expect(container.textContent).not.toContain('12.8');
+  });
+});
